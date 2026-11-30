@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<!-- user-scalable=no: 브라우저 자체 확대를 끈다. 확대는 우리가 직접 처리해야
+     원격 화면의 좌표를 정확히 되돌릴 수 있다. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>WorkBridge</title>
+
+<!-- 앱으로 설치되게 한다 (PWA).
+     주소창과 탭이 걷히면 화면이 그만큼 넓어진다. 1920 짜리를 6인치에 욱여넣는
+     판에 위아래로 100px 씩 뺏기면 더 못 쓴다.
+
+     iOS 는 manifest 를 거의 안 본다. apple- 로 시작하는 것들이 그쪽 몫이고,
+     서비스 워커도 필요 없다. 사내망(http)에서는 서비스 워커가 아예 등록되지
+     않으므로(보안 컨텍스트가 아니다) 안드로이드 설치는 외부망 주소에서만 뜬다.
+     iOS 의 [홈 화면에 추가] 는 http 에서도 된다. -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0b0f18">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="WorkBridge">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+               background:#0b0f18; color:#e2e8f0;
+               font-family:'맑은 고딕','Malgun Gothic',system-ui,sans-serif;
+               overscroll-behavior:none; touch-action:none; user-select:none; }
+
+  /* 세로로 쌓는다. 겹치지 않게 하려면 위에 띄우지 말고 자리를 나눠야 한다. */
+  #app { position:fixed; left:0; top:0; right:0; display:flex; flex-direction:column;
+         height:100%; }
+
+  /* ---- 위쪽 막대: 버튼만 쓴다 ----
+     예전에는 상태 표시와 버튼이 한 줄을 나눠 썼는데, 버튼이 늘자 또 밀려서 겹쳤다.
+     이제 이 줄은 버튼 전용이고, 상태는 화면 위에 따로 띄운다. 자리를 다투지 않으니
+     버튼을 더 넣어도 겹칠 수 없다. */
+  #top { flex:0 0 auto; display:flex; align-items:center; gap:6px;
+         padding:6px 8px; background:#111827;
+         border-bottom:1px solid rgba(255,255,255,.08);
+         overflow-x:auto; scrollbar-width:none; }
+  #top::-webkit-scrollbar { display:none; }
+
+  #bar { display:flex; gap:6px; margin-left:auto; }
+
+  .btn { flex:0 0 auto; background:#1e293b; color:#cbd5e1;
+         border:1px solid rgba(255,255,255,.14); border-radius:9px;
+         padding:7px 10px; font-size:12.5px; cursor:pointer; white-space:nowrap; }
+  .btn:active { background:#334155; }
+  .btn.on { background:rgba(6,182,212,.22); color:#22d3ee; border-color:rgba(6,182,212,.5); }
+#bPrivacy.on { background:#422006; color:#fbbf24; border-color:#f59e0b; }
+#bPrivacy:disabled { opacity:.5; cursor:wait; }
+  .btn.danger { color:#fca5a5; border-color:rgba(248,113,113,.35); }
+
+  /* 해상도는 고를 게 많아 목록이 낫다. 휴대폰에서는 자판 대신 OS 선택창이 뜬다. */
+  select.btn { -webkit-appearance:none; appearance:none; padding-right:22px;
+               background-image:linear-gradient(45deg,transparent 50%,#cbd5e1 50%),
+                                linear-gradient(135deg,#cbd5e1 50%,transparent 50%);
+               background-position:calc(100% - 12px) 12px, calc(100% - 8px) 12px;
+               background-size:4px 4px, 4px 4px; background-repeat:no-repeat; }
+  select.btn option { background:#1e293b; color:#e2e8f0; }
+
+  /* ---- 화면 ---- */
+  #stage { flex:1 1 auto; position:relative; overflow:hidden; background:#000; }
+
+  /* 화면과 커서를 같은 상자에 담아 함께 움직인다.
+     커서를 화면 그림에 그려 넣지 않는 이유: 그러면 마우스를 흔들기만 해도
+     그 자리 조각이 계속 바뀐 것으로 잡혀 프레임마다 다시 압축해 보내게 된다. */
+  #world { position:absolute; left:0; top:0; transform-origin:0 0; }
+  #screen { display:block; cursor:crosshair; }
+
+  #cur { position:absolute; left:0; top:0; transform-origin:0 0;
+         pointer-events:none; image-rendering:pixelated;
+         filter:drop-shadow(0 0 1.5px rgba(0,0,0,.85)); }
+
+  /* ---- 상태 표시 ----
+     화면 위에 얹되 반투명하고 작게. 가릴 것이 거의 없고, 눌러서 감출 수도 있다.
+     두 칸씩 두 줄로 접어 가로로 길어지지 않게 한다. */
+  #hud { position:absolute; left:6px; top:6px; z-index:4;
+         display:grid; grid-template-columns:auto auto; gap:0 10px;
+         padding:4px 7px; border-radius:7px;
+         background:rgba(15,23,42,.5); border:1px solid rgba(255,255,255,.07);
+         font-size:9.5px; line-height:1.45; white-space:nowrap;
+         opacity:.62; pointer-events:auto; cursor:pointer;
+         -webkit-backdrop-filter:blur(2px); backdrop-filter:blur(2px); }
+  #hud:active { opacity:1; }
+  #hud.off { display:none; }
+  #hud .k { color:#94a3b8; }
+  #hud .v { color:#22d3ee; font-variant-numeric:tabular-nums; }
+  #hud.bad .v { color:#f87171; }
+
+  /* 트랙패드 안내 (처음 한 번만) */
+  #tip { position:absolute; left:50%; top:12px; transform:translateX(-50%);
+         background:rgba(15,23,42,.92); border:1px solid rgba(255,255,255,.15);
+         border-radius:10px; padding:8px 12px; font-size:12px; line-height:1.7;
+         z-index:5; max-width:92%; text-align:center; }
+
+  /* ---- 아래쪽 조합키 (모바일에서만) ---- */
+  #keys { flex:0 0 auto; display:none; gap:6px; padding:7px 8px;
+          padding-bottom:calc(7px + env(safe-area-inset-bottom));
+          background:#111827; border-top:1px solid rgba(255,255,255,.08);
+          overflow-x:auto; scrollbar-width:none; }
+  #keys::-webkit-scrollbar { display:none; }
+  body.touch #keys { display:flex; }
+
+  /* ---- 글자 입력줄 ----
+     예전에는 보이지 않는 칸에 받아서 글자가 들어오는 즉시 원격으로 넘겼다.
+     그런데 한글은 자판이 자모를 모아 한 글자를 만드는 동안 계속 값이 바뀐다.
+     그걸 중간에 가져가 버리니 조합이 깨져 "코스피" 가 "ㅋㅗㅅㅡㅍㅣ" 로 갔다.
+     이제는 여기에 눈에 보이게 적고, 다 적은 뒤 한 번에 보낸다.
+     자판이 조합을 끝까지 마칠 수 있고, 보내기 전에 눈으로 확인도 된다. */
+  #type { flex:0 0 auto; display:none; gap:6px; align-items:flex-end;
+          padding:7px 8px; background:#0f172a;
+          border-top:1px solid rgba(255,255,255,.08); }
+  #type.on { display:flex; }
+
+  /* 여러 줄을 적을 수 있다. 줄 수에 맞춰 스스로 자라고, 다섯 줄부터는 안에서 넘긴다. */
+  #kbd { flex:1 1 auto; min-width:0; background:#1e293b; color:#e2e8f0;
+         border:1px solid rgba(255,255,255,.16); border-radius:9px;
+         padding:9px 11px; font-size:16px; /* 16px 미만이면 iOS 가 화면을 확대한다 */
+         font-family:inherit; outline:none; line-height:1.45;
+         resize:none; overflow-y:auto; max-height:26vh; }
+  #kbd:focus { border-color:rgba(34,211,238,.6); }
+
+  #msg { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+         flex-direction:column; gap:14px; z-index:30; background:rgba(11,15,24,.94);
+         text-align:center; padding:24px; }
+  #msg .t { font-size:17px; font-weight:bold; }
+  #msg .s { font-size:13px; color:#94a3b8; line-height:1.7; }
+
+  /* ---- 어느 PC 를 볼지 고르는 창 ----
+     화면 한가운데에 띄운다. 잘못 고르면 남의 PC 를 조작하게 되므로, 구석에
+     작게 두거나 마지막에 고른 것으로 조용히 이어 붙이지 않는다. 매번 묻는다. */
+  #pick { position:fixed; inset:0; z-index:40; display:none;
+          align-items:center; justify-content:center; padding:20px;
+          background:rgba(11,15,24,.96); }
+  #pick.on { display:flex; }
+
+  #pickCard { width:100%; max-width:420px; max-height:86vh; display:flex; flex-direction:column;
+              background:rgba(22,30,49,.98); border:1px solid rgba(255,255,255,.12);
+              border-radius:18px; padding:22px 20px; box-shadow:0 10px 40px rgba(0,0,0,.6); }
+  #pickCard h2 { margin:0 0 4px; font-size:17px; text-align:center; }
+  #pickCard .sub { font-size:12px; color:#94a3b8; text-align:center; margin-bottom:16px; }
+
+  #pickList { overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin:0 -4px; padding:0 4px; }
+
+  .pc { display:flex; align-items:center; gap:11px; width:100%; text-align:left;
+        background:#1e293b; color:#e2e8f0; border:1px solid rgba(255,255,255,.12);
+        border-radius:12px; padding:12px 14px; font-family:inherit; font-size:14px; cursor:pointer; }
+  .pc:active { background:#334155; }
+  .pc .ic { font-size:20px; flex:0 0 auto; }
+  .pc .tx { flex:1 1 auto; min-width:0; }
+  .pc .nm { font-weight:bold; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pc .ad { font-size:11px; color:#94a3b8; font-family:Consolas,monospace; }
+  .pc.self { border-color:rgba(6,182,212,.45); }
+  .pc.self .nm { color:#22d3ee; }
+  .pc[disabled] { opacity:.45; cursor:default; }
+  .pc[disabled] .ad { color:#fca5a5; }
+
+  #pickNote { margin-top:16px; font-size:11px; color:#64748b; line-height:1.7; text-align:center; }
+
+  /* ---- 잠깐 뜨는 알림 ----
+     전체 화면 덮개(#msg)를 쓰면 알림 하나에 화면이 2초씩 가려진다.
+     클립보드처럼 자주 쓰는 것은 화면을 가리면 안 된다. */
+  #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%) translateY(8px);
+           z-index:50; max-width:88%; padding:10px 16px; border-radius:11px;
+           background:rgba(15,23,42,.96); border:1px solid rgba(255,255,255,.16);
+           color:#e2e8f0; font-size:12.5px; line-height:1.55; text-align:center;
+           pointer-events:none; opacity:0; transition:opacity .16s, transform .16s;
+           -webkit-backdrop-filter:blur(3px); backdrop-filter:blur(3px); }
+  #toast.on { opacity:1; transform:translateX(-50%) translateY(0); }
+
+  /* ---- 덮개 공통 (파일 / 클립보드) ---- */
+  .over { position:fixed; inset:0; z-index:45; display:none;
+          align-items:center; justify-content:center; padding:16px;
+          background:rgba(11,15,24,.93); }
+  .over.on { display:flex; }
+  .card { width:100%; background:rgba(22,30,49,.99);
+          border:1px solid rgba(255,255,255,.12); border-radius:16px;
+          display:flex; flex-direction:column; box-shadow:0 10px 40px rgba(0,0,0,.6); }
+  .card .hd { display:flex; align-items:center; gap:8px; padding:14px 16px;
+              border-bottom:1px solid rgba(255,255,255,.08); }
+  .card .hd .ti { font-size:15px; font-weight:bold; flex:1 1 auto; }
+
+  /* ---- 파일 ---- */
+  #files .card { max-width:720px; height:min(86vh,720px); }
+  #files .hd { flex-wrap:wrap; }
+  #fsUploadStatus, #fsUploadErrorList { overflow-wrap:anywhere; }
+
+  #fsPath { flex:1 1 auto; min-width:0; font-family:Consolas,monospace; font-size:11.5px;
+            color:#22d3ee; background:#0b0f18; border:1px solid rgba(255,255,255,.12);
+            border-radius:8px; padding:7px 10px; overflow:hidden; text-overflow:ellipsis;
+            white-space:nowrap; direction:rtl; text-align:left; }
+
+  #fsBar { display:flex; gap:6px; padding:9px 16px; align-items:center;
+           border-bottom:1px solid rgba(255,255,255,.08); }
+
+  #fsList { flex:1 1 auto; overflow-y:auto; padding:6px 8px; }
+
+  .row { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px;
+         cursor:pointer; font-size:13px; }
+  .row:hover { background:rgba(255,255,255,.05); }
+  /* 고르는 칸. 줄을 눌러 들어가는 것과 헷갈리지 않게 확실히 떼어 둔다. */
+  .row .ck { flex:0 0 auto; width:17px; height:17px; margin:0; cursor:pointer;
+             accent-color:#22d3ee; }
+  .row.sel { background:rgba(6,182,212,.12); }
+
+  .row .ic { width:20px; text-align:center; flex:0 0 auto; }
+  .row .nm { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .sz { flex:0 0 auto; font-size:11px; color:#94a3b8; font-variant-numeric:tabular-nums; }
+  .row .dt { flex:0 0 auto; font-size:11px; color:#64748b; width:112px; text-align:right; }
+  .row .tar { flex:0 0 auto; font-size:10.5px; color:#a78bfa; border:1px solid rgba(167,139,250,.4);
+              border-radius:6px; padding:2px 6px; }
+  .row.dir .nm { color:#7dd3fc; }
+
+  #fsFoot { padding:9px 16px; border-top:1px solid rgba(255,255,255,.08);
+            font-size:11.5px; color:#94a3b8; min-height:38px; line-height:1.6; }
+
+  #fsProg { height:4px; background:rgba(255,255,255,.08); border-radius:2px; overflow:hidden;
+            margin-top:6px; display:none; }
+  #fsProg.on { display:block; }
+  #fsProg i { display:block; height:100%; width:0; background:#22d3ee; transition:width .12s linear; }
+
+  /* ---- 클립보드 예비 창 ----
+     navigator.clipboard 는 https 에서만 열린다. 사내망(http)으로 들어오면 막히므로
+     그때는 사람이 직접 Ctrl+C / Ctrl+V 할 칸을 내준다. */
+  #clip .card { max-width:520px; }
+  #clipTx { margin:14px 16px; background:#0b0f18; color:#e2e8f0;
+            border:1px solid rgba(255,255,255,.16); border-radius:10px;
+            padding:10px 12px; font-size:14px; font-family:inherit; line-height:1.5;
+            min-height:150px; resize:vertical; outline:none; }
+  #clipTx:focus { border-color:rgba(34,211,238,.6); }
+  #clipFt { display:flex; gap:8px; justify-content:flex-end; padding:0 16px 14px; }
+
+  .spin { width:34px; height:34px; border:3px solid rgba(255,255,255,.15);
+          border-top-color:#22d3ee; border-radius:50%; animation:sp 1s linear infinite; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div id="top">
+    <div id="bar">
+      <!-- 하위 PC 가 없으면 이 단추는 자바스크립트가 감춘다. 고를 것이 하나뿐인데
+           고르는 단추를 두면 누를 때마다 헛걸음이다. -->
+      <button class="btn" id="bPc" hidden>PC</button>
+      <button class="btn" id="bMon">화면 1</button>
+      <button class="btn" id="bPrivacy" disabled title="원격 PC의 실제 모니터를 검게 가립니다. 원격 화면은 유지됩니다.">◼ 모니터 가리기</button>
+      <button class="btn" id="bFit">맞춤</button>
+      <!-- 커서 감도. 트랙패드(터치)에서만 뜻이 있다 - 마우스로 찍는 PC 에서는
+           moveBy 를 아예 안 지나가서 눌러도 아무 일이 안 일어난다.
+           안 먹는 단추를 띄워 두면 화면 속도 조절인 줄 알고 누른다. -->
+      <button class="btn" id="bSpeed" hidden>커서 보통</button>
+      <button class="btn" id="bSize">크기 75%</button>
+      <select class="btn" id="selRes" title="원격 PC 의 화면 해상도"></select>
+      <button class="btn" id="bQual">화질 자동</button>
+      <button class="btn" id="bKbd">자판</button>
+      <!-- 화면으로는 글자를 옮길 수 없다. 눈으로 읽어 손으로 다시 치는 수밖에 없었다.
+           긴 주소나 로그를 옮길 때 이게 제일 답답한 부분이었다. -->
+      <button class="btn" id="bClipUp" title="내 클립보드를 원격 PC 에 넣기">클립 ↑</button>
+      <button class="btn" id="bClipDn" title="원격 PC 의 클립보드 가져오기">클립 ↓</button>
+      <button class="btn" id="bFiles">파일</button>
+      <button class="btn danger" id="bOut">종료</button>
+    </div>
+  </div>
+
+  <div id="stage">
+    <div id="world">
+      <canvas id="screen"></canvas>
+      <img id="cur" alt="" hidden>
+    </div>
+
+    <div id="hud" title="눌러서 감추기">
+      <span><span class="k">지연</span> <span class="v" id="mLat">-</span><span class="k">ms</span></span>
+      <span title="화면 타일을 그린 브라우저 갱신 주기 수입니다. 화면이 정지하면 0이며, 전체 화면 한 장의 완성을 뜻하지 않습니다."><span class="k">갱신/s</span> <span class="v" id="mFps">-</span></span>
+      <span><span class="k">KB/s</span> <span class="v" id="mKbps">-</span></span>
+      <span><span class="k">캡처</span> <span class="v" id="mWay">-</span></span>
+    </div>
+    <div id="tip">
+      손가락으로 <b>밀면</b> 커서 이동 (트랙패드처럼)<br>
+      탭=클릭 · 두 번 탭=더블클릭 · 두 번 탭 후 끌기=드래그<br>
+      두 손가락 탭=우클릭 · 두 손가락 위아래=휠 · 벌리기=확대<br>
+      커서가 빠르면 <b>속도</b>, 화면이 느리면 <b>크기</b>를 낮추세요<br>
+      글자는 <b>자판</b>을 눌러 아래 칸에 적고 <b>전송</b>
+    </div>
+  </div>
+
+  <div id="type">
+    <textarea id="kbd" rows="1" placeholder="여기에 적고 전송을 누르세요 (여러 줄 가능)"
+              autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"
+              enterkeyhint="enter"></textarea>
+    <button class="btn" id="bSend">전송</button>
+    <button class="btn" id="bSendEnter">↵ 끔</button>
+  </div>
+
+  <div id="keys">
+    <button class="btn mod" data-vk="17">Ctrl</button>
+    <button class="btn mod" data-vk="18">Alt</button>
+    <button class="btn mod" data-vk="16">Shift</button>
+    <button class="btn mod" data-vk="91">Win</button>
+    <button class="btn" data-tap="27">Esc</button>
+    <button class="btn" data-tap="9">Tab</button>
+    <button class="btn" data-tap="13">Enter</button>
+    <button class="btn" data-tap="8">⌫</button>
+    <button class="btn" data-tap="46">Del</button>
+    <button class="btn" data-tap="38">↑</button>
+    <button class="btn" data-tap="40">↓</button>
+    <button class="btn" data-tap="37">←</button>
+    <button class="btn" data-tap="39">→</button>
+  </div>
+</div>
+
+<div id="msg">
+  <div class="spin"></div>
+  <div class="t">연결 중…</div>
+  <div class="s" id="msgSub"></div>
+</div>
+
+<div id="pick">
+  <div id="pickCard">
+    <h2>어느 PC 를 보시겠습니까?</h2>
+    <div class="sub" id="pickSub"></div>
+    <div id="pickList"></div>
+    <div id="pickNote">하위 PC 는 이 PC 를 거쳐 연결됩니다.<br>접속하면 그 PC 화면에도 표시됩니다.</div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<div id="files" class="over">
+  <div class="card">
+    <div class="hd">
+      <div class="ti">파일</div>
+      <button class="btn" id="fsHome">💻 내 컴퓨터</button>
+      <button class="btn" id="fsUp">↑ 위로</button>
+      <button class="btn" id="fsNew">새 폴더</button>
+      <!-- 스크립트로 input.click() 을 부르지 않는다.
+           그건 악성코드가 몰래 파일을 올릴 때 쓰는 수법이라, 백신·EDR 이 막는 일이 있다.
+           막히면 change 가 아예 안 떠서 파일을 골라도 아무 일도 안 일어난다 (실제로 그랬다).
+           label 로 진짜 input 을 누르게 하면 사람이 직접 누른 것이라 막힐 이유가 없다. -->
+      <label class="btn" id="fsSend" for="fsPick">파일 올리기</label>
+      <label class="btn" id="fsSendFolder" for="fsFolderPick">폴더 올리기</label>
+      <button class="btn danger" id="fsClose">닫기</button>
+    </div>
+    <div id="fsBar">
+      <label class="btn" id="fsAllWrap" style="display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="fsAll" style="margin:0;accent-color:#22d3ee;">모두
+      </label>
+      <div id="fsPath">&#8206;</div>
+      <button class="btn on" id="fsGet" hidden>고른 것 받기</button>
+    </div>
+    <div id="fsList"></div>
+    <div id="fsFoot">
+      <span id="fsMsg">폴더를 눌러 들어가고, 파일을 눌러 받습니다.</span>
+      <div>파일 여러 개 또는 폴더들을 이 창에 끌어 놓아 올릴 수 있습니다.</div>
+      <div id="fsUploadStatus" role="status" aria-live="polite"></div>
+      <button class="btn danger" id="fsUploadCancel" hidden>전송 취소</button>
+      <details id="fsUploadErrors" hidden><summary>전송하지 못한 항목</summary><div id="fsUploadErrorList" style="white-space:pre-wrap;max-height:120px;overflow:auto;"></div></details>
+      <div id="fsProg"><i></i></div>
+    </div>
+  </div>
+</div>
+
+<!-- display:none 으로 감추면 안 된다. 그 상태의 파일 입력을 못 여는 브라우저·보안 제품이
+     있다. 자리만 안 차지하게 밀어 두고 실체는 살려 둔다. -->
+<input type="file" id="fsPick" multiple
+       style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;">
+<input type="file" id="fsFolderPick" webkitdirectory multiple
+       style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;">
+
+<div id="clip" class="over">
+  <div class="card">
+    <div class="hd"><div class="ti" id="clipTi">클립보드</div></div>
+    <textarea id="clipTx" spellcheck="false"></textarea>
+    <div id="clipFt">
+      <button class="btn" id="clipDo">보내기</button>
+      <button class="btn danger" id="clipX">닫기</button>
+    </div>
+  </div>
+</div>
+
+<script src="/media.js"></script>
+<script src="/upload-chunks.js"></script>
+<script src="/viewer.js"></script>
+</body>
+</html>

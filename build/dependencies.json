@@ -1,0 +1,24 @@
+{
+  "caddy": {
+    "version": "2.11.7",
+    "archiveSha256": "0a1edc0b799512051c57071ce0e798d3f2cf67dc98171366f1d2b326072e3b06"
+  },
+  "node": {
+    "version": "24.22.0",
+    "exeSha256": "ba93f9a70bd86fce3ebbb39ec758501458453467aa92a34a0a3602d1e3fc2b9c"
+  },
+  "vdd": {
+    "mttvdd.cat": "08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6",
+    "MttVDD.dll": "c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05",
+    "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
+    "vdd_settings.xml": "6a4a7723c1185a6cf19482e3ae62bb6c61b1d8d4fbd4ae34ea29f8ca6f3bde9c"
+  },
+  "ffmpeg": {
+    "version": "n9.0.2-17-g2a571b6068",
+    "license": "LGPL-3.0-or-later",
+    "directory": "ffmpeg-n9.0.2-17-g2a571b6068-win64-lgpl-9.0",
+    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-win64-lgpl-9.0.zip",
+    "archiveSha256": "6b264b9e6019103f601d98c292bd332fd87acf1c5e941ddff4fb71760fe63432",
+    "exeSha256": "0e482b853f2fd4821055d20cdce510f0eea6027037c04b994f454a2136e8868e"
+  }
+}
