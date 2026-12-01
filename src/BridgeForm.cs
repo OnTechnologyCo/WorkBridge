@@ -28,8 +28,9 @@ namespace WorkBridge
             Font fS = new Font("맑은 고딕", 8.5f);
 
             Text = "하위 PC (브릿지)";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            AutoScroll = true;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(600, 400);
@@ -174,6 +175,7 @@ namespace WorkBridge
         {
             using (PeerForm f = new PeerForm(null))
             {
+                UiScaler.Attach(f);
                 if (f.ShowDialog(this) != DialogResult.OK) return;
 
                 peers.Add(f.Result);
@@ -195,6 +197,7 @@ namespace WorkBridge
 
             using (PeerForm f = new PeerForm(p))
             {
+                UiScaler.Attach(f);
                 if (f.ShowDialog(this) != DialogResult.OK) return;
 
                 Bridge.Save(peers);
@@ -257,6 +260,7 @@ namespace WorkBridge
         {
             using (ScanForm f = new ScanForm())
             {
+                UiScaler.Attach(f);
                 if (f.ShowDialog(this) != DialogResult.OK) return;
                 if (f.Picked.Count == 0) return;
 
@@ -295,8 +299,9 @@ namespace WorkBridge
             Font fS = new Font("맑은 고딕", 8.5f);
 
             Text = edit == null ? "하위 PC 넣기" : "하위 PC 고치기";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            AutoScroll = true;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(400, 280);
@@ -466,8 +471,9 @@ namespace WorkBridge
             Font fS = new Font("맑은 고딕", 8.5f);
 
             Text = "랜에서 원격제어 PC 찾기";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            AutoScroll = true;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(460, 400);

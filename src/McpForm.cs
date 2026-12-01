@@ -18,7 +18,7 @@ namespace WorkBridge
         internal McpForm(Func<string> getStatus)
         {
             readStatus=getStatus;Text="Web MCP 설정";ClientSize=new Size(620,550);
-            Font=new Font("맑은 고딕",9);StartPosition=FormStartPosition.CenterParent;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;MinimizeBox=false;
+            Font=new Font("맑은 고딕",9);StartPosition=FormStartPosition.CenterParent;FormBorderStyle=FormBorderStyle.Sizable;MaximizeBox=true;MinimizeBox=false;AutoScroll=true;
             Config.Reload();McpOptions o=McpOptions.Load();
             LabelAt("ChatGPT, Claude, Codex는 HTTPS /mcp 주소로 연결합니다.\r\n연결 화면에서 원격제어 ID와 비밀번호로 로그인하세요.",20,18,580,48);
             enabled=new CheckBox{Text="이 PC의 Web MCP 사용 · 프로그램 시작 시 자동 실행",Checked=o.Enabled,Location=new Point(20,76),AutoSize=true};Controls.Add(enabled);

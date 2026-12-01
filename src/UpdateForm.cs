@@ -20,8 +20,9 @@ namespace WorkBridge
         {
             Text = "GitHub 자동 업데이트 설정";
             ClientSize = new Size(460, 290);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            AutoScroll = true;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Color.FromArgb(15, 23, 42);

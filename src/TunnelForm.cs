@@ -17,8 +17,8 @@ namespace WorkBridge
             Text = "외부망 연결 설정";
             ClientSize = new Size(660, 520);
             Font = new Font("맑은 고딕", 9F);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false; MinimizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true; MinimizeBox = false; AutoScroll = true;
             StartPosition = FormStartPosition.CenterParent;
             AddLabel(this, "연결 방식", 18, 23, 110);
             provider.SetBounds(140, 18, 495, 28);

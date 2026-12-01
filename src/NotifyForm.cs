@@ -29,8 +29,9 @@ namespace WorkBridge
             Font fS = new Font("맑은 고딕", 8.5f);
 
             Text = "알림 설정 (텔레그램)";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            AutoScroll = true;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(520, 332);

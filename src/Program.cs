@@ -72,6 +72,20 @@ namespace WorkBridge
 
         private Label lblSvc;
 
+        private UiScaler scaler;
+
+        private Label lblDisplayInfo;
+
+        private ComboBox cboUiScale;
+
+        private Label lblUiScale;
+
+        private GroupBox grpCfg, grpExt, grpSvc;
+
+        private Button btnExtSettings;
+
+        private LinkLabel lnkMcp;
+
         private NotifyIcon tray;
 
         private ToolStripMenuItem miLan, miExt, miTunnel, miSvc;
@@ -348,7 +362,7 @@ namespace WorkBridge
 
         /// <summary>이 프로그램의 판 번호. 창 제목과 머리글에 보인다.</summary>
 
-        internal const string Version = "1.10.0";
+        internal const string Version = "1.10.1";
 
 
 
@@ -361,23 +375,29 @@ namespace WorkBridge
 
             Text = administratorWindow ? "WorkBridge v" + Version + " (관리자)" : "WorkBridge v" + Version;
 
-            ClientSize = new Size(560, 780);
+            AutoScaleMode = AutoScaleMode.None;
+
+            ClientSize = new Size(560, 804);
 
             BackColor = Color.FromArgb(15, 23, 42);
 
             ForeColor = Color.White;
 
-            FormBorderStyle = FormBorderStyle.FixedSingle;
+            FormBorderStyle = FormBorderStyle.Sizable;
 
-            MaximizeBox = false;
+            MaximizeBox = true;
 
             StartPosition = FormStartPosition.CenterScreen;
 
 
 
+            UiScaler.GlobalZoomPercent = UiPreferences.LoadUiScale();
+
             LoadIcons();
 
             BuildUi();
+
+            AttachScaler();
 
             BuildTray();
             if (!WorkBridgeSecrets.ConfigProtection.IsAdministrator) {
@@ -659,6 +679,8 @@ namespace WorkBridge
 
                 {
 
+                    UiScaler.Attach(f);
+
                     if (f.ShowDialog(this) == DialogResult.OK)
 
                     {
@@ -784,6 +806,8 @@ namespace WorkBridge
                 Size = new Size(524, 156)
 
             };
+
+            grpCfg = g;
 
             Controls.Add(g);
 
@@ -946,7 +970,7 @@ namespace WorkBridge
             {
 
                 if (!RequireAdminSettings()) return;
-                using (BridgeForm f = new BridgeForm()) f.ShowDialog(this);
+                using (BridgeForm f = new BridgeForm()) { UiScaler.Attach(f); f.ShowDialog(this); }
 
 
 
@@ -973,6 +997,7 @@ namespace WorkBridge
             // ---- 외부망 ----
 
             var mcpLink = new LinkLabel { Text = "Web MCP 설정 · HTTPS / OAuth 연결", Location = new Point(14,132), Size = new Size(490,20), Font = fS, LinkColor = Color.FromArgb(34,211,238) };
+            lnkMcp = mcpLink;
             mcpLink.LinkClicked += delegate { if (!RequireAdminSettings()) return; using(var form=new McpForm(delegate {
 
                 if(!svcMode)return server.McpNote;
@@ -981,7 +1006,7 @@ namespace WorkBridge
 
                 return string.IsNullOrEmpty(st.McpNote)?"실행 중인 서비스에 MCP 상태 정보가 없습니다. 새 setup으로 업데이트하세요.":st.McpNote;
 
-            }))form.ShowDialog(this); };
+            })) { UiScaler.Attach(form); form.ShowDialog(this); } };
 
             g.Controls.Add(mcpLink);
 
@@ -1003,6 +1028,8 @@ namespace WorkBridge
 
             };
 
+            grpExt = gx;
+
             Controls.Add(gx);
 
 
@@ -1015,13 +1042,17 @@ namespace WorkBridge
 
             Button settings = Btn("연결 설정", 350, 24, 156, Color.FromArgb(51, 65, 85), fS);
 
+            btnExtSettings = settings;
+
             settings.Click += delegate {
                 if (!RequireAdminSettings()) return;
                 Config.Reload();
 
                 using (TunnelForm form = new TunnelForm())
-
+                {
+                    UiScaler.Attach(form);
                     if (form.ShowDialog(this) != DialogResult.OK) return;
+                }
 
                 lastExt = "";
 
@@ -1054,7 +1085,7 @@ namespace WorkBridge
             {
 
                 if (!RequireAdminSettings()) return;
-                using (NotifyForm f = new NotifyForm()) f.ShowDialog(this);
+                using (NotifyForm f = new NotifyForm()) { UiScaler.Attach(f); f.ShowDialog(this); }
 
 
 
@@ -1111,6 +1142,8 @@ namespace WorkBridge
                 Size = new Size(524, 132)
 
             };
+
+            grpSvc = gs;
 
             Controls.Add(gs);
 
@@ -1249,6 +1282,68 @@ namespace WorkBridge
 
             Controls.Add(lstLog);
 
+            // ---- 현재 해상도 · DPI · 글자 크기 표시 및 창 크기 배율 조절 ----
+            lblDisplayInfo = new Label
+            {
+                Text = "",
+                Font = fS,
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new Point(16, 773),
+                Size = new Size(358, 20)
+            };
+            Controls.Add(lblDisplayInfo);
+
+            lblUiScale = Lbl("창 배율", 382, 773, fS);
+            Controls.Add(lblUiScale);
+
+            cboUiScale = new ComboBox
+            {
+                Location = new Point(436, 769),
+                Size = new Size(104, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(34, 211, 238),
+                FlatStyle = FlatStyle.Flat,
+                Font = fS
+            };
+            int[] zoomChoices = new[] { 0, 80, 90, 100, 115, 130, 150 };
+            int selectedZoomIdx = 0;
+            for (int i = 0; i < zoomChoices.Length; i++)
+            {
+                cboUiScale.Items.Add(zoomChoices[i] == 0 ? "자동 (권장)" : (zoomChoices[i] + "%"));
+                if (zoomChoices[i] == UiScaler.GlobalZoomPercent) selectedZoomIdx = i;
+            }
+            cboUiScale.SelectedIndex = selectedZoomIdx;
+            cboUiScale.SelectedIndexChanged += delegate
+            {
+                int idx = cboUiScale.SelectedIndex;
+                if (idx < 0 || idx >= zoomChoices.Length || scaler == null) return;
+                int pct = zoomChoices[idx];
+                scaler.SetUserZoomPercent(pct);
+                UiPreferences.SaveUiScale(pct);
+                UpdateDisplayInfo();
+            };
+            Controls.Add(cboUiScale);
+
+        }
+
+        private void AttachScaler()
+        {
+            scaler = UiScaler.Attach(this);
+            scaler.MarkStretchX(lblState, txtLan, txtExt, lblViewers, grpCfg, grpExt, grpSvc,
+                txtPass, cboScreen, lnkMcp, lblTunnelProvider, lblExt, lblSvc, chkKeep, chkHideTray, lstLog, lblDisplayInfo);
+            scaler.MarkAnchorRight(btnUpdate, btnCopyLan, btnCopyExt, btnOpenExt, btnApply, btnStart, btnBridge,
+                btnExtSettings, btnTunnel, btnNotify, btnSvc, lblUiScale, cboUiScale);
+            scaler.MarkStretchY(lstLog);
+            scaler.MarkAnchorBottom(lblDisplayInfo, lblUiScale, cboUiScale);
+            scaler.MetricsChanged += UpdateDisplayInfo;
+            UpdateDisplayInfo();
+        }
+
+        private void UpdateDisplayInfo()
+        {
+            if (lblDisplayInfo == null || scaler == null || lblDisplayInfo.IsDisposed) return;
+            lblDisplayInfo.Text = scaler.FormatDisplaySummary();
         }
 
 
