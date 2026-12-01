@@ -34,8 +34,8 @@ namespace WorkBridge
         /// <summary>이 PC 를 문으로 삼아 하위 PC 에 붙어 있는 사람 수. 이 화면을 보는 것은 아니다.</summary>
         internal int Relays;
 
-        /// <summary>화면 접속, 브릿지 중계 또는 대용량 파일 업로드가 진행 중인지 여부.</summary>
-        internal bool IsBusy { get { return Viewers > 0 || Relays > 0 || FileChunkUpload.HasActiveUploads; } }
+        /// <summary>화면 접속, 브릿지 중계, 대용량 파일 업로드 또는 화면 녹화가 진행 중인지 여부.</summary>
+        internal bool IsBusy { get { return Viewers > 0 || Relays > 0 || FileChunkUpload.HasActiveUploads || ScreenRecorder.IsRecording; } }
 
         internal event Action<string> Notice;      // 접속/해제 알림 (UI 가 받아 표시)
 
@@ -52,6 +52,8 @@ namespace WorkBridge
 
         internal bool Start(int p, bool startMcp = false)
         {
+            // 비정상 종료(전원 차단 등) 후 남아 있던 빈 녹화 파일 정리 및 용량 확인.
+            ScreenRecorder.Initialize();
             // 화면 포트 충돌이 별도 MCP 포트의 시작까지 막으면 안 된다.
             if (startMcp) StartMcp();
             try
@@ -79,7 +81,8 @@ namespace WorkBridge
 
         internal void Stop()
         {
-            // 연결 종료/포트 변경 시 모니터가 검은 상태로 남지 않도록 복구한다.
+            // 서버 종료·포트 변경 시 진행 중인 녹화를 안전하게 마무리하고 모니터 가리기를 복구한다.
+            ScreenRecorder.StopAllGracefully();
             PrivacyScreen.Reset();
             if (mcpGateway != null) { mcpGateway.Dispose(); mcpGateway = null; }
             if (mcp != null) { mcp.Dispose(); mcp = null; }
@@ -274,12 +277,30 @@ namespace WorkBridge
                     case "/fs/upload/finish":
                     case "/fs/upload/cancel":
                     case "/fs/mkdir":
+                    case "/fs/delete":
                     {
                         int pc = QInt(query, "pc", 0);
 
                         if (pc > 0) { DoFsBridge(stream, lines, sess, ip, pc, path, query, method, preRead); return; }
 
                         DoFs(stream, lines, sess, ip, path, query, method, preRead);
+                        return;
+                    }
+
+                    // ---- 화면 녹화 / 캡처 ----
+                    case "/rec/status":
+                    case "/rec/start":
+                    case "/rec/stop":
+                    case "/rec/capture":
+                    case "/rec/settings":
+                    case "/rec/list":
+                    case "/rec/file":
+                    case "/rec/delete":
+                    {
+                        int pc = QInt(query, "pc", 0);
+                        if (pc > 0) { DoFsBridge(stream, lines, sess, ip, pc, path, query, method, preRead); return; }
+
+                        DoRec(stream, lines, sess, ip, path, query, method, preRead);
                         return;
                     }
 
@@ -293,9 +314,10 @@ namespace WorkBridge
                     {
                         // pc=0 이거나 없으면 이 PC 다. 그 외에는 하위 PC 로 중계한다.
                         int pc = QInt(query, "pc", 0);
+                        bool monitorOnly = string.Equals(QStr(query, "mode"), "monitor", StringComparison.OrdinalIgnoreCase);
 
-                        if (pc > 0) DoBridge(stream, lines, sess, ip, pc, preRead);
-                        else DoWebSocket(stream, lines, sess, ip);
+                        if (pc > 0) DoBridge(stream, lines, sess, ip, pc, preRead, monitorOnly);
+                        else DoWebSocket(stream, lines, sess, ip, monitorOnly);
                         return;
                     }
                 }
@@ -530,6 +552,80 @@ namespace WorkBridge
                     return;
                 }
 
+                case "/fs/delete":
+                {
+                    if (method != "POST")
+                    {
+                        SendJson(stream, "405 Method Not Allowed", "{\"ok\":false,\"err\":\"파일 삭제는 POST 요청이 필요합니다.\"}");
+                        return;
+                    }
+                    if (Header(lines, "X-RC-Fs") != "1" && Header(lines, "X-RC-Upload") != "1")
+                    {
+                        SendJson(stream, "403 Forbidden", "{\"ok\":false,\"err\":\"인증된 파일 삭제 요청이 아닙니다.\"}");
+                        return;
+                    }
+
+                    int len = 0;
+                    int.TryParse(Header(lines, "Content-Length") ?? "0", out len);
+                    string body = ReadBody(stream, preRead, len, 1024 * 1024);
+
+                    var paths = new List<string>();
+                    var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+                    if (!string.IsNullOrEmpty(body))
+                    {
+                        try
+                        {
+                            var obj = ser.Deserialize<Dictionary<string, object>>(body);
+                            if (obj != null)
+                            {
+                                object arrObj;
+                                if (obj.TryGetValue("paths", out arrObj))
+                                {
+                                    var arr = arrObj as object[];
+                                    if (arr != null)
+                                    {
+                                        foreach (object item in arr)
+                                        {
+                                            string s = item as string;
+                                            if (!string.IsNullOrEmpty(s)) paths.Add(s);
+                                        }
+                                    }
+                                    var listObj = arrObj as System.Collections.ArrayList;
+                                    if (listObj != null)
+                                    {
+                                        foreach (object item in listObj)
+                                        {
+                                            string s = item as string;
+                                            if (!string.IsNullOrEmpty(s)) paths.Add(s);
+                                        }
+                                    }
+                                }
+                                string single = Json.Str(obj, "p");
+                                if (!string.IsNullOrEmpty(single)) paths.Add(single);
+                            }
+                        }
+                        catch { }
+                    }
+                    if (paths.Count == 0 && !string.IsNullOrEmpty(p)) paths.Add(p);
+
+                    int deletedCount;
+                    List<string> errors;
+                    Files.Delete(paths, out deletedCount, out errors);
+
+                    Notify(string.Format("파일 삭제 - {0} ({1}) {2}개 완료{3}",
+                        sess.User, ip, deletedCount, errors.Count > 0 ? (" / 실패 " + errors.Count + "개") : ""));
+
+                    SendJson(stream, "200 OK", ser.Serialize(new
+                    {
+                        ok = errors.Count == 0 && deletedCount > 0,
+                        deleted = deletedCount,
+                        failed = errors.Count,
+                        errors = errors,
+                        err = errors.Count > 0 ? errors[0] : (deletedCount == 0 ? "삭제된 항목이 없습니다." : "")
+                    }));
+                    return;
+                }
+
                 case "/fs/put":
                 {
                     if (method != "POST") { SendResult(stream, "파일 전송은 POST 요청이 필요합니다."); return; }
@@ -627,11 +723,272 @@ namespace WorkBridge
             string why;
             if (!Bridge.Http(stream, peer, method, path, StripPc(query),
                              Header(lines, "Range"), Header(lines, "Content-Type"),
-                             Header(lines, "X-RC-Upload"), len, preRead, ip, out why))
+                             Header(lines, "X-RC-Upload"), len, preRead, ip, out why,
+                             Header(lines, "X-RC-Rec"), Header(lines, "X-RC-Fs")))
             {
                 Send(stream, "502 Bad Gateway", "application/json; charset=utf-8",
                      Encoding.UTF8.GetBytes("{\"err\":\"" + Json.Escape(why) + "\"}"), "");
             }
+        }
+
+        // ---------------------------------------------------------------- 화면 녹화 / 캡처
+
+        private void DoRec(NetworkStream stream, string[] lines, Session sess, string ip,
+                           string path, string query, string method, byte[] preRead)
+        {
+            var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+            bool mutating = path == "/rec/start" || path == "/rec/stop" || path == "/rec/capture" ||
+                            path == "/rec/settings" || path == "/rec/delete";
+
+            if (mutating)
+            {
+                if (method != "POST")
+                {
+                    SendJson(stream, "405 Method Not Allowed", "{\"ok\":false,\"err\":\"POST 요청이 필요합니다.\"}");
+                    return;
+                }
+                if (Header(lines, "X-RC-Rec") != "1")
+                {
+                    SendJson(stream, "403 Forbidden", "{\"ok\":false,\"err\":\"인증된 녹화/캡처 요청이 아닙니다.\"}");
+                    return;
+                }
+            }
+
+            if (path == "/rec/status")
+            {
+                SendJson(stream, "200 OK", ser.Serialize(BuildRecStatusPayload()));
+                return;
+            }
+
+            if (path == "/rec/list")
+            {
+                string kind = QStr(query, "kind");
+                if (kind != "recordings" && kind != "captures")
+                {
+                    SendJson(stream, "400 Bad Request", "{\"ok\":false,\"err\":\"목록 종류는 recordings 또는 captures 여야 합니다.\"}");
+                    return;
+                }
+                string active = kind == "recordings" ? ScreenRecorder.ActiveFileName : "";
+                List<MediaFileItem> items = MediaStore.ListFiles(kind, active);
+                var list = new List<object>(items.Count);
+                long total = 0;
+                foreach (MediaFileItem it in items)
+                {
+                    total += it.Size;
+                    list.Add(new { name = it.Name, size = it.Size, time = it.Time, active = it.Active });
+                }
+                SendJson(stream, "200 OK", ser.Serialize(new { ok = true, kind = kind, count = items.Count, totalBytes = total, items = list }));
+                return;
+            }
+
+            if (path == "/rec/file")
+            {
+                if (method != "GET" && method != "HEAD")
+                {
+                    SendJson(stream, "405 Method Not Allowed", "{\"ok\":false,\"err\":\"GET 또는 HEAD 요청만 지원합니다.\"}");
+                    return;
+                }
+                string kind = QStr(query, "kind");
+                string name = QStr(query, "name");
+                bool inlineView = QStr(query, "inline") == "1";
+                string full = MediaStore.ResolveMediaFile(kind, name);
+                if (full == null || !File.Exists(full))
+                {
+                    Send(stream, "404 Not Found", "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("파일을 찾을 수 없습니다."), "Cache-Control: no-store\r\n");
+                    return;
+                }
+                string ext = Path.GetExtension(full).ToLowerInvariant();
+                string ctype = ext == ".mp4" ? "video/mp4" : (ext == ".png" ? "image/png" : "image/jpeg");
+                stream.WriteTimeout = Timeout.Infinite;
+                if (!inlineView)
+                    Notify(string.Format("미디어 다운로드 - {0} ({1}) {2}/{3}", sess.User, ip, kind, name));
+                Files.Send(stream, lines, full, method == "HEAD", inlineView, ctype);
+                return;
+            }
+
+            int bodyLen = 0;
+            int.TryParse(Header(lines, "Content-Length") ?? "0", out bodyLen);
+            string body = ReadBody(stream, preRead, bodyLen, 64 * 1024);
+            Dictionary<string, object> req = null;
+            if (!string.IsNullOrEmpty(body))
+            {
+                try { req = ser.Deserialize<Dictionary<string, object>>(body); }
+                catch { req = null; }
+            }
+
+            if (path == "/rec/settings")
+            {
+                MediaSettings cur = MediaStore.LoadSettings();
+                ApplyRecSettings(cur, req);
+                MediaSettings saved = MediaStore.SaveSettings(cur);
+                MediaStore.EnforceRecordingQuota(ScreenRecorder.ActiveFileName, 0);
+                MediaStore.EnforceCaptureCount();
+                Notify(string.Format("녹화/캡처 설정 변경 - {0} ({1})", sess.User, ip));
+                SendJson(stream, "200 OK", ser.Serialize(new { ok = true, settings = saved, status = BuildRecStatusPayload() }));
+                return;
+            }
+
+            if (path == "/rec/start")
+            {
+                MediaSettings cur = MediaStore.LoadSettings();
+                if (req != null && req.Count > 0)
+                {
+                    ApplyRecSettings(cur, req);
+                    cur = MediaStore.SaveSettings(cur);
+                }
+                int screen = req != null ? Json.Int(req, "screen", 0) : 0;
+                string err;
+                if (!ScreenRecorder.Start(screen, cur, out err))
+                {
+                    SendJson(stream, "200 OK", ser.Serialize(new { ok = false, err = err, status = BuildRecStatusPayload() }));
+                    return;
+                }
+                Notify(string.Format("화면 녹화 시작 - {0} ({1})", sess.User, ip));
+                SendJson(stream, "200 OK", ser.Serialize(new { ok = true, status = BuildRecStatusPayload() }));
+                return;
+            }
+
+            if (path == "/rec/stop")
+            {
+                string file, err; long size;
+                if (!ScreenRecorder.Stop(out file, out size, out err))
+                {
+                    SendJson(stream, "200 OK", ser.Serialize(new { ok = false, err = err, status = BuildRecStatusPayload() }));
+                    return;
+                }
+                Notify(string.Format("화면 녹화 중지 - {0} ({1}) {2}", sess.User, ip, file));
+                SendJson(stream, "200 OK", ser.Serialize(new { ok = true, file = file, size = size, status = BuildRecStatusPayload() }));
+                return;
+            }
+
+            if (path == "/rec/capture")
+            {
+                int screen = req != null ? Json.Int(req, "screen", 0) : 0;
+                string fmt = req != null ? Json.Str(req, "format") : "";
+                try
+                {
+                    int count, maxCount; string policy;
+                    MediaFileItem item = ScreenRecorder.CaptureScreen(screen, fmt, out count, out maxCount, out policy);
+                    Notify(string.Format("화면 캡처 - {0} ({1}) {2}", sess.User, ip, item.Name));
+                    SendJson(stream, "200 OK", ser.Serialize(new
+                    {
+                        ok = true,
+                        item = new { name = item.Name, size = item.Size, time = item.Time },
+                        count = count,
+                        maxCount = maxCount,
+                        policy = policy,
+                        status = BuildRecStatusPayload()
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    SendJson(stream, "200 OK", ser.Serialize(new { ok = false, err = "화면 캡처 실패: " + ex.Message }));
+                }
+                return;
+            }
+
+            if (path == "/rec/delete")
+            {
+                string kind = req != null ? Json.Str(req, "kind") : "";
+                if (kind != "recordings" && kind != "captures")
+                {
+                    SendJson(stream, "400 Bad Request", "{\"ok\":false,\"err\":\"대상 종류가 올바르지 않습니다.\"}");
+                    return;
+                }
+                bool all = req != null && Json.Bool(req, "all", false);
+                if (all)
+                {
+                    int deleted = MediaStore.DeleteAll(kind, ScreenRecorder.ActiveFileName);
+                    Notify(string.Format("미디어 전체 삭제 - {0} ({1}) {2} {3}개", sess.User, ip, kind, deleted));
+                    SendJson(stream, "200 OK", ser.Serialize(new { ok = true, deleted = deleted, status = BuildRecStatusPayload() }));
+                    return;
+                }
+                string name = req != null ? Json.Str(req, "name") : "";
+                string err;
+                if (!MediaStore.DeleteFile(kind, name, ScreenRecorder.ActiveFileName, out err))
+                {
+                    SendJson(stream, "200 OK", ser.Serialize(new { ok = false, err = err }));
+                    return;
+                }
+                Notify(string.Format("미디어 삭제 - {0} ({1}) {2}/{3}", sess.User, ip, kind, name));
+                SendJson(stream, "200 OK", ser.Serialize(new { ok = true, status = BuildRecStatusPayload() }));
+                return;
+            }
+        }
+
+        private static void SendJson(NetworkStream s, string status, string json)
+        {
+            Send(s, status, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json), "Cache-Control: no-store\r\n");
+        }
+
+        private static void ApplyRecSettings(MediaSettings target, Dictionary<string, object> req)
+        {
+            if (target == null || req == null) return;
+            if (req.ContainsKey("durationMin")) target.RecordDurationMinutes = Json.Int(req, "durationMin", target.RecordDurationMinutes);
+            if (req.ContainsKey("continuous")) target.RecordContinuous = Json.Bool(req, "continuous", target.RecordContinuous);
+            if (req.ContainsKey("systemAudio")) target.RecordSystemAudio = Json.Bool(req, "systemAudio", target.RecordSystemAudio);
+            if (req.ContainsKey("microphone")) target.RecordMicrophone = Json.Bool(req, "microphone", target.RecordMicrophone);
+            if (req.ContainsKey("fps")) target.RecordFps = Json.Int(req, "fps", target.RecordFps);
+            if (req.ContainsKey("quality")) target.RecordQuality = Json.Str(req, "quality");
+            if (req.ContainsKey("maxStorageMB")) target.RecordMaxStorageMB = Json.Int(req, "maxStorageMB", target.RecordMaxStorageMB);
+            if (req.ContainsKey("overflowPolicy")) target.RecordOverflowPolicy = Json.Str(req, "overflowPolicy");
+            if (req.ContainsKey("recordAutoDownload")) target.RecordAutoDownload = Json.Bool(req, "recordAutoDownload", target.RecordAutoDownload);
+
+            if (req.ContainsKey("captureMaxCount")) target.CaptureMaxCount = Json.Int(req, "captureMaxCount", target.CaptureMaxCount);
+            if (req.ContainsKey("capturePolicy")) target.CapturePolicy = Json.Str(req, "capturePolicy");
+            if (req.ContainsKey("captureFormat")) target.CaptureFormat = Json.Str(req, "captureFormat");
+            if (req.ContainsKey("captureAutoDownload")) target.CaptureAutoDownload = Json.Bool(req, "captureAutoDownload", target.CaptureAutoDownload);
+            target.Normalize();
+        }
+
+        private static object BuildRecStatusPayload()
+        {
+            RecordingSnapshot snap = ScreenRecorder.GetSnapshot();
+            MediaSettings settings = MediaStore.LoadSettings();
+            int recCount, capCount;
+            long recBytes, capBytes;
+            MediaStore.StorageStats("recordings", out recCount, out recBytes);
+            MediaStore.StorageStats("captures", out capCount, out capBytes);
+
+            return new
+            {
+                ok = true,
+                recording = snap.Recording,
+                file = snap.File,
+                elapsedSec = snap.ElapsedSec,
+                remainingSec = snap.RemainingSec,
+                durationMin = snap.DurationMin,
+                continuous = snap.Continuous,
+                segment = snap.Segment,
+                currentBytes = snap.CurrentBytes,
+                encoder = snap.Encoder,
+                audioNote = snap.AudioNote,
+                lastCompletedFile = snap.LastCompletedFile,
+                lastCompletedSize = snap.LastCompletedSize,
+                lastCompletedAt = snap.LastCompletedAt,
+                lastNotice = snap.LastNotice,
+                lastError = snap.LastError,
+                recordingCount = recCount,
+                recordingTotalBytes = recBytes,
+                captureCount = capCount,
+                captureTotalBytes = capBytes,
+                settings = new
+                {
+                    durationMin = settings.RecordDurationMinutes,
+                    continuous = settings.RecordContinuous,
+                    systemAudio = settings.RecordSystemAudio,
+                    microphone = settings.RecordMicrophone,
+                    fps = settings.RecordFps,
+                    quality = settings.RecordQuality,
+                    maxStorageMB = settings.RecordMaxStorageMB,
+                    overflowPolicy = settings.RecordOverflowPolicy,
+                    recordAutoDownload = settings.RecordAutoDownload,
+                    captureMaxCount = settings.CaptureMaxCount,
+                    capturePolicy = settings.CapturePolicy,
+                    captureFormat = settings.CaptureFormat,
+                    captureAutoDownload = settings.CaptureAutoDownload
+                }
+            };
         }
 
         /// <summary>
@@ -713,7 +1070,7 @@ namespace WorkBridge
         /// 101 을 그대로 흘려보낼 수 없어 프레임을 뜯어 고쳐야 한다)
         /// </summary>
         private void DoBridge(NetworkStream stream, string[] lines, Session sess, string ip,
-                              int pc, byte[] preRead)
+                              int pc, byte[] preRead, bool monitorOnly = false)
         {
             string key = Header(lines, "Sec-WebSocket-Key");
             if (string.IsNullOrEmpty(key)) return;
@@ -724,12 +1081,12 @@ namespace WorkBridge
             stream.ReadTimeout = 15000; // ping/ACK도 끊겼으면 눌린 입력을 무한히 남기지 않는다.      // 화면이 안 바뀌면 한참 조용하다
 
             Interlocked.Increment(ref Relays);
-            Notify(string.Format("브릿지 연결 - {0} → {1} ({2})", sess.User, p.Name, ip));
+            Notify(string.Format("브릿지 연결{0} - {1} → {2} ({3})", monitorOnly ? " (모니터링)" : "", sess.User, p.Name, ip));
 
             try
             {
                 string why;
-                if (!Bridge.Relay(stream, p, key, preRead, ip, out why))
+                if (!Bridge.Relay(stream, p, key, preRead, ip, out why, monitorOnly))
                     Refuse(stream, key, why);
             }
             catch { }
@@ -778,6 +1135,11 @@ namespace WorkBridge
 
         private void DoWebSocket(NetworkStream stream, string[] lines, Session sess, string ip)
         {
+            DoWebSocket(stream, lines, sess, ip, false);
+        }
+
+        private void DoWebSocket(NetworkStream stream, string[] lines, Session sess, string ip, bool initialMonitorOnly)
+        {
             string key = Header(lines, "Sec-WebSocket-Key");
             if (string.IsNullOrEmpty(key)) return;
 
@@ -792,8 +1154,9 @@ namespace WorkBridge
             WebSocketConn ws = new WebSocketConn(stream);
             // 소켓별 내부 토큰: 클라이언트 JSON으로 소유자를 위조할 수 없다.
             object privacyViewer = new object();
+            bool monitorOnly = initialMonitorOnly;
             Interlocked.Increment(ref Viewers);
-            Notify(string.Format("화면 연결 - {0} ({1})", sess.User, ip));
+            Notify(string.Format("화면 연결{0} - {1} ({2})", monitorOnly ? " (모니터링)" : "", sess.User, ip));
 
             int screenIndex = 0;
             InputInjector input = new InputInjector();
@@ -849,11 +1212,35 @@ namespace WorkBridge
 
                     switch (t)
                     {
+                        case "mode":
+                        {
+                            string modeVal = Json.Str(o, "v");
+                            if (modeVal == "monitor")
+                            {
+                                monitorOnly = true;
+                                input.Release();
+                                Notify("모니터링 모드 전환 - " + sess.User + " (" + ip + ")");
+                            }
+                            else if (modeVal == "control")
+                            {
+                                monitorOnly = false;
+                                Notify("원격 제어 모드 전환 - " + sess.User + " (" + ip + ")");
+                            }
+                            string modeResp = "{\"t\":\"mode\",\"v\":\"" + (monitorOnly ? "monitor" : "control") + "\"}";
+                            output.Post(delegate { ws.SendText(modeResp); });
+                            break;
+                        }
                         case "privacy":
                         {
                             string privacyOp = Json.Str(o, "op");
                             bool active, ok; string error;
-                            if (privacyOp == "on" || privacyOp == "off")
+                            if (privacyOp == "on" && monitorOnly)
+                            {
+                                active = PrivacyScreen.IsActive;
+                                ok = false;
+                                error = "모니터링 모드에서는 모니터 가리기를 켤 수 없습니다.";
+                            }
+                            else if (privacyOp == "on" || privacyOp == "off")
                             {
                                 ok = PrivacyScreen.Set(privacyViewer, privacyOp == "on", out active, out error);
                                 if (ok) Notify("프라이버시 화면 " + (active ? "켜짐" : "해제") + " - " + sess.User + " (" + ip + ")");
@@ -921,18 +1308,21 @@ namespace WorkBridge
                         // 브라우저가 보내는 좌표는 "받은 그림" 기준이다.
                         // 축소해서 보내는 중이면 그만큼 되돌려야 실제 화면 좌표가 된다.
                         case "move":
+                            if (monitorOnly) break;
                             InputInjector.MoveTo(map.X(Json.Int(o, "x", 0)),
                                                  map.Y(Json.Int(o, "y", 0)));
                             System.Threading.Interlocked.Exchange(ref moveSeq[0], Json.Int(o, "n", 0));
                             break;
 
                         case "btn":
+                            if (monitorOnly) break;
                             input.Button(map.X(Json.Int(o, "x", 0)),
                                                  map.Y(Json.Int(o, "y", 0)),
                                                  Json.Int(o, "b", 0), Json.Bool(o, "d", true));
                             break;
 
                         case "wheel":
+                            if (monitorOnly) break;
                             InputInjector.Wheel(map.X(Json.Int(o, "x", 0)),
                                                 map.Y(Json.Int(o, "y", 0)),
                                                 Json.Int(o, "d", 0), Json.Bool(o, "h", false));
@@ -956,6 +1346,7 @@ namespace WorkBridge
                         // 모니터 없는 PC 는 이게 없으면 작은 화면에 갇힌다.
                         case "screen":
                         {
+                            if (monitorOnly) break;
                             int nw = Json.Int(o, "w", 0), nh = Json.Int(o, "h", 0);
                             if (nw <= 0 || nh <= 0) break;
 
@@ -1003,10 +1394,12 @@ namespace WorkBridge
                         }
 
                         case "key":
+                            if (monitorOnly) break;
                             input.Key((ushort)Json.Int(o, "vk", 0), Json.Bool(o, "d", true));
                             break;
 
                         case "text":
+                            if (monitorOnly) break;
                             InputInjector.Text(Json.Str(o, "s"));
                             break;
 
@@ -1039,6 +1432,7 @@ namespace WorkBridge
                         // 이쪽 클립보드를 원격 PC 에 넣는다.
                         case "clipset":
                         {
+                            if (monitorOnly) break;
                             string s = Json.Str(o, "s");
                             output.Post(delegate {
                             bool ok = Files.ClipSet(s);
@@ -1056,7 +1450,8 @@ namespace WorkBridge
                         case "ping":
                             string pong = "{\"t\":\"pong\",\"c\":" +
                                 Json.Num(o, "c", 0).ToString("R", System.Globalization.CultureInfo.InvariantCulture) +
-                                ",\"privacy\":" + (PrivacyScreen.IsActive ? "true" : "false") + "}";
+                                ",\"privacy\":" + (PrivacyScreen.IsActive ? "true" : "false") +
+                                ",\"mode\":\"" + (monitorOnly ? "monitor" : "control") + "\"}";
                             output.Post(delegate { ws.SendText(pong); });
                             break;
                     }

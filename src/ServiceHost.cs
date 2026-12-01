@@ -89,7 +89,21 @@ namespace WorkBridge
             {
                 stop = true;
                 poke.Set();
+                GracefulStopAgent();
                 KillAgent();
+            }
+
+            private void GracefulStopAgent()
+            {
+                if (agent == null) return;
+                try
+                {
+                    if (agent.HasExited) return;
+                    using (EventWaitHandle ev = EventWaitHandle.OpenExisting(Agent.StopEventName))
+                        ev.Set();
+                    agent.WaitForExit(4500);
+                }
+                catch { }
             }
 
             // 로그인, 잠금, 사용자 전환 때 바로 다시 살펴본다.

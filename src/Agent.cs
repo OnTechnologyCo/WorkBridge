@@ -20,14 +20,30 @@ namespace WorkBridge
             // 감시 서비스(WorkBridgeSvc)가 곧바로 대리 프로세스를 재시작할 수 있게 한다.
             AppDomain.CurrentDomain.UnhandledException += delegate (object sender, UnhandledExceptionEventArgs e)
             {
+                try { ScreenRecorder.StopAllGracefully(); } catch { }
                 try { SvcLog.Write("대리 프로세스 치명적 오류로 종료됨: " + e.ExceptionObject); } catch { }
                 Environment.Exit(1);
             };
+            AppDomain.CurrentDomain.ProcessExit += delegate
+            {
+                try { ScreenRecorder.StopAllGracefully(); } catch { }
+            };
+            try
+            {
+                Microsoft.Win32.SystemEvents.SessionEnding += delegate
+                {
+                    try { ScreenRecorder.StopAllGracefully(); } catch { }
+                };
+            }
+            catch { }
 
             Config.EnsureWritable(); // Policy is protected before any privileged work.
             Server server = new Server();
             server.Notice += delegate (string s) { SvcLog.Write(s); };
             server.StartMcp();
+
+            // 서비스 종료/PC 종료 시 대리 프로세스가 강제 종료되기 전에 진행 중인 녹화를 마무리할 수 있게 한다.
+            StartShutdownWatcher(server);
 
             Native.MakeDpiAware();
             Tunnel.KillOrphans();
@@ -173,6 +189,32 @@ namespace WorkBridge
                     SvcLog.Write("방화벽을 포트 " + Config.Port + " 에 맞췄습니다.");
             }
             catch { }
+        }
+
+        internal const string StopEventName = "Global\\WorkBridge.AgentStop";
+
+        private static void StartShutdownWatcher(Server server)
+        {
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    bool created;
+                    using (EventWaitHandle ev = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName, out created))
+                    {
+                        if (!created) ev.Reset();
+                        ev.WaitOne();
+                        SvcLog.Write("종료 신호 수신 — 진행 중인 녹화와 연결을 안전하게 마무리합니다.");
+                        try { ScreenRecorder.StopAllGracefully(); } catch { }
+                        try { server.Stop(); } catch { }
+                        Environment.Exit(0);
+                    }
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Name = "WorkBridge.ShutdownWatcher";
+            t.Start();
         }
 
         internal static string StatusPath { get { return Path.Combine(SvcLog.Dir, "status.txt"); } }

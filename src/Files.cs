@@ -162,7 +162,7 @@ namespace WorkBridge
         /// Range 가 없으면 90% 에서 끊겨도 처음부터 다시 받아야 한다.
         /// (FileSharer 에서 그대로 겪었다)
         /// </summary>
-        internal static void Send(Stream to, string[] reqLines, string path, bool head)
+        internal static void Send(Stream to, string[] reqLines, string path, bool head, bool inlineContent = false, string contentType = null)
         {
             FileInfo fi;
             try { fi = new FileInfo(Path.GetFullPath(path)); }
@@ -193,14 +193,15 @@ namespace WorkBridge
 
             StringBuilder h = new StringBuilder();
             h.Append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
-            h.Append("Content-Type: application/octet-stream\r\n");
+            h.Append("Content-Type: ").Append(string.IsNullOrEmpty(contentType) ? "application/octet-stream" : contentType).Append("\r\n");
             h.Append("Content-Length: ").Append(length).Append("\r\n");
             h.Append("Accept-Ranges: bytes\r\n");
             if (partial) h.Append("Content-Range: bytes ").Append(start).Append('-').Append(end).Append('/').Append(total).Append("\r\n");
 
             // 한글 이름을 머리글에 날것으로 넣으면 클라이언트마다 다르게 깨진다.
             // ASCII 예비 이름과 RFC 5987 값을 같이 준다.
-            h.Append("Content-Disposition: attachment; filename=\"").Append(HeaderSafe(fi.Name))
+            h.Append("Content-Disposition: ").Append(inlineContent ? "inline" : "attachment")
+             .Append("; filename=\"").Append(HeaderSafe(fi.Name))
              .Append("\"; filename*=UTF-8''").Append(Uri.EscapeDataString(fi.Name)).Append("\r\n");
 
             h.Append("Last-Modified: ").Append(fi.LastWriteTimeUtc.ToString("R")).Append("\r\n");
@@ -878,6 +879,130 @@ namespace WorkBridge
             byte[] b = Encoding.UTF8.GetBytes(text);
             try { s.Write(b, 0, b.Length); s.Flush(); }
             catch { }
+        }
+
+        // ---------------------------------------------------------------- 파일 · 폴더 삭제
+
+        internal static void Delete(IList<string> rawPaths, out int deleted, out List<string> errors)
+        {
+            deleted = 0;
+            errors = new List<string>();
+            if (rawPaths == null || rawPaths.Count == 0)
+            {
+                errors.Add("삭제할 항목이 없습니다.");
+                return;
+            }
+
+            int limit = Math.Min(rawPaths.Count, MaxPick);
+            for (int i = 0; i < limit; i++)
+            {
+                string raw = (rawPaths[i] ?? "").Trim();
+                if (raw.Length == 0) continue;
+
+                string full;
+                try { full = Path.GetFullPath(raw); }
+                catch { errors.Add(raw + ": 경로가 올바르지 않습니다."); continue; }
+
+                string root;
+                try { root = Path.GetPathRoot(full); }
+                catch { root = ""; }
+
+                if (string.IsNullOrEmpty(root) ||
+                    string.Equals(full.TrimEnd('\\') + "\\", root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add(full + ": 드라이브 루트는 삭제할 수 없습니다.");
+                    continue;
+                }
+
+                try
+                {
+                    bool isDir = Directory.Exists(full);
+                    bool isFile = !isDir && File.Exists(full);
+                    if (!isDir && !isFile)
+                    {
+                        errors.Add(Path.GetFileName(full) + ": 대상을 찾을 수 없습니다.");
+                        continue;
+                    }
+
+                    FileAttributes attrs = File.GetAttributes(full);
+                    bool isReparse = (attrs & FileAttributes.ReparsePoint) != 0;
+
+                    if (isDir)
+                    {
+                        // 심볼릭 링크·정션은 링크 자체만 제거하고 대상 폴더 내부는 지우지 않는다.
+                        if (isReparse)
+                        {
+                            Directory.Delete(full, false);
+                        }
+                        else
+                        {
+                            ClearReadOnlyAttributes(full);
+                            Directory.Delete(full, true);
+                        }
+                    }
+                    else
+                    {
+                        if (!isReparse && (attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(full, attrs & ~FileAttributes.ReadOnly);
+                        File.Delete(full);
+                    }
+                    deleted++;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    errors.Add(Path.GetFileName(full) + ": 삭제할 권한이 없거나 사용 중입니다.");
+                }
+                catch (IOException ex)
+                {
+                    errors.Add(Path.GetFileName(full) + ": " + ex.Message);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(Path.GetFileName(full) + ": " + ex.Message);
+                }
+            }
+        }
+
+        private static void ClearReadOnlyAttributes(string dir)
+        {
+            var stack = new Stack<string>();
+            stack.Push(dir);
+            while (stack.Count > 0)
+            {
+                string current = stack.Pop();
+                try
+                {
+                    FileAttributes da = File.GetAttributes(current);
+                    if ((da & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((da & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(current, da & ~FileAttributes.ReadOnly);
+                }
+                catch { continue; }
+
+                try
+                {
+                    foreach (string f in Directory.GetFiles(current))
+                    {
+                        try
+                        {
+                            FileAttributes fa = File.GetAttributes(f);
+                            if ((fa & FileAttributes.ReparsePoint) == 0 && (fa & FileAttributes.ReadOnly) != 0)
+                                File.SetAttributes(f, fa & ~FileAttributes.ReadOnly);
+                        }
+                        catch { }
+                    }
+                    foreach (string sub in Directory.GetDirectories(current))
+                    {
+                        try
+                        {
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) == 0)
+                                stack.Push(sub);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
         }
 
         private static void Text(Stream s, string status, string body)

@@ -156,7 +156,7 @@ var movePending = false;
 var moveSeq = 0;
 
 function sendMove() {
-  if (!alive || !inputReady || movePending) return;
+  if (!alive || !inputReady || movePending || viewMode !== 'control') return;
   movePending = true;
   var gen = wsGen;
   function tickMove() {
@@ -209,6 +209,49 @@ function toRemote(clientX, clientY) {
 // 다시 붙을 때도 같은 곳으로 가야 한다 - 끊겼다고 슬그머니 다른 PC 에 붙으면
 // 사용자는 모르는 채로 남의 화면을 조작하게 된다.
 var curPc = 0;
+var curScreen = 0;
+var viewMode = 'control';        // 'control' | 'monitor' | 'files'
+var pickSelectedMode = 'control';
+
+function isMonitorMode() { return viewMode === 'monitor'; }
+function isFilesOnly() { return viewMode === 'files'; }
+
+function currentPcName() {
+  if (!peerData) return location.host;
+  if (!curPc) return peerData.self || location.host;
+  for (var i = 0; i < (peerData.peers || []).length; i++)
+    if (peerData.peers[i].id === curPc) return peerData.peers[i].name;
+  return 'PC #' + curPc;
+}
+
+function syncViewModeUi() {
+  var mon = isMonitorMode();
+  var filesOnly = isFilesOnly();
+  document.body.classList.toggle('monitor-mode', mon);
+  document.body.classList.toggle('files-only', filesOnly);
+
+  var bm = document.getElementById('bMode');
+  if (bm) {
+    bm.classList.toggle('mon-on', mon);
+    bm.textContent = mon ? '👁 모니터링' : '🖱 제어';
+    bm.title = mon ? '모니터링(보기 전용) 중 — 눌러서 원격 제어로 전환' : '원격 제어 중 — 눌러서 모니터링(보기 전용)으로 전환';
+  }
+
+  if (mon) {
+    var tp = document.getElementById('type');
+    if (tp) tp.classList.remove('on');
+    clearMods();
+  }
+
+  var fsModeSwitch = document.getElementById('fsModeSwitch');
+  var fsLogout = document.getElementById('fsLogout');
+  var fsClose = document.getElementById('fsClose');
+  var fsTitle = document.getElementById('fsTitle');
+  if (fsModeSwitch) fsModeSwitch.hidden = !filesOnly;
+  if (fsLogout) fsLogout.hidden = !filesOnly;
+  if (fsClose) fsClose.hidden = filesOnly;
+  if (fsTitle) fsTitle.textContent = filesOnly ? ('파일 탐색 (화면 없음) · ' + currentPcName()) : '파일';
+}
 
 // 스스로 끊은 것(PC 를 바꾸려고)과 회선이 끊긴 것을 구별한다.
 // 안 그러면 PC 를 바꾸는 순간 옛 연결이 "끊겼다" 며 스스로 다시 붙어,
@@ -216,48 +259,73 @@ var curPc = 0;
 var wsGen = 0;
 
 function connect() {
+  if (isFilesOnly()) return;
   if (videoTransport) videoTransport.stop(false);
   var gen = ++wsGen;
   resetInput(false);
   inputReady = false; firstInit = true; supportsFlow = false;
   privacyPending = false; updatePrivacy(false);
+  syncViewModeUi();
   renderGen++; tileVersions = {}; packetJobs = []; moveSeq = 0;
   curPngReady = false; curImg.hidden = true;
   var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  var wsParams = [];
+  if (curPc) wsParams.push('pc=' + curPc);
+  if (isMonitorMode()) wsParams.push('mode=monitor');
 
-  ws = new WebSocket(proto + location.host + '/ws' + (curPc ? '?pc=' + curPc : ''));
+  ws = new WebSocket(proto + location.host + '/ws' + (wsParams.length ? '?' + wsParams.join('&') : ''));
   ws.binaryType = 'arraybuffer';
 
-  ws.onopen = function () { if (gen !== wsGen) return; alive = true; msg('화면 준비 중…', ''); };
+  ws.onopen = function () {
+    if (gen !== wsGen) return;
+    alive = true;
+    if (isMonitorMode()) {
+      try { ws.send(JSON.stringify({ t: 'mode', v: 'monitor' })); } catch (e) { }
+    }
+    msg(isMonitorMode() ? '모니터링 화면 준비 중…' : '화면 준비 중…', '');
+  };
   ws.onmessage = function (ev) { if (gen === wsGen) onMessage(ev); };
 
   ws.onclose = function () {
     if (gen === wsGen && videoTransport) videoTransport.stop(false);
-    if (gen !== wsGen) return;          // 우리가 갈아탄 것이다. 되살리지 않는다
+    if (gen !== wsGen || isFilesOnly()) return;          // 우리가 갈아탄 것이다. 되살리지 않는다
 
     alive = false; inputReady = false;
     privacyPending = false; updatePrivacy(false);
     resetInput(false); renderGen++; tileVersions = {}; packetJobs = [];
     msg('연결이 끊어졌습니다', '잠시 후 다시 연결합니다…');
-    setTimeout(function () { if (gen === wsGen) connect(); }, 1500);
+    setTimeout(function () { if (gen === wsGen && !isFilesOnly()) connect(); }, 1500);
   };
 
   ws.onerror = function () { };
 }
 
-/// 다른 PC 로 갈아탄다. 화면은 완전히 새로 받아야 한다.
-function switchTo(pc) {
+/// 다른 PC 또는 다른 접속 모드(원격 제어 / 모니터링 / 파일 탐색만)로 갈아탄다.
+function switchTo(pc, mode) {
   cancelUpload();
   fsCur = ''; fsUpTo = null; fsList.innerHTML = '';
-  fsBox.classList.remove('on');
+  if (typeof recOnSwitchPc === 'function') recOnSwitchPc();
   resetInput(true); inputReady = false;
   wsGen++;                              // 옛 소켓의 onclose 가 다시 붙지 못하게
 
+  if (videoTransport) videoTransport.stop(false);
   try { if (ws) ws.close(); } catch (e) { }
   ws = null;
   alive = false;
 
   curPc = pc;
+  if (mode === 'control' || mode === 'monitor' || mode === 'files') viewMode = mode;
+  syncViewModeUi();
+
+  if (isFilesOnly()) {
+    W = 0; H = 0;
+    hideMsg();
+    fsBox.classList.add('on');
+    fsGo('');
+    return;
+  }
+
+  fsBox.classList.remove('on');
 
   // 크기가 다른 PC 로 옮기면 옛 화면이 잠깐 남아 어긋나 보인다.
   // 어차피 init 이 오면 다시 잡으므로 여기서 지워 둔다.
@@ -320,10 +388,12 @@ function onMessage(ev) {
 
       if (m.sizes) fillRes(m.sizes, m.sw, m.sh);
 
-      document.getElementById('bMon').textContent = '화면 ' + (m.screen + 1);
+      curScreen = m.screen || 0;
+      document.getElementById('bMon').textContent = '화면 ' + (curScreen + 1);
       if (fit) doFit(); else applyTransform();
       hideMsg();
       syncPrivacyButton();
+      if (typeof recRefreshStatus === 'function') recRefreshStatus(true);
       if (videoTransport) videoTransport.start(m);
     }
     else if (m.t === 'rtc') { if (videoTransport) videoTransport.handle(m); }
@@ -347,8 +417,18 @@ function onMessage(ev) {
     }
     else if (m.t === 'pong') {
       document.getElementById('mLat').textContent = Math.round(performance.now() - m.c);
-      // Existing latency ping also carries privacy state: no additional poll traffic.
+      // Existing latency ping also carries privacy and mode state: no additional poll traffic.
       if (typeof m.privacy === 'boolean' && !privacyPending) updatePrivacy(m.privacy);
+      if ((m.mode === 'monitor' || m.mode === 'control') && !isFilesOnly() && viewMode !== m.mode) {
+        viewMode = m.mode;
+        syncViewModeUi();
+      }
+    }
+    else if (m.t === 'mode') {
+      if ((m.v === 'monitor' || m.v === 'control') && !isFilesOnly()) {
+        viewMode = m.v;
+        syncViewModeUi();
+      }
     }
     else if (m.t === 'privacy') {
       privacyPending = false;
@@ -511,6 +591,7 @@ function send(o) {
   if (o.t === 'quality' && videoTransport) videoTransport.quality(o.q);
   if (!ws || ws.readyState !== 1) return false;
   var input = o.t === 'btn' || o.t === 'key' || o.t === 'move' || o.t === 'wheel' || o.t === 'text';
+  if ((input || o.t === 'clipset' || o.t === 'screen') && viewMode !== 'control') return false;
   if (input && (!alive || !inputReady)) return false;
   if (input && busyOverlay() && o.d !== false) return false;
   if (o.t === 'btn' || o.t === 'key') {
@@ -578,7 +659,19 @@ function click(btn) {
 // ---------------------------------------------------------------- 데스크톱 입력
 
 if (!isTouch) {
+  var monPan = null;
+
   cv.addEventListener('mousemove', function (e) {
+    if (isMonitorMode()) {
+      if (monPan) {
+        offX += e.clientX - monPan.x;
+        offY += e.clientY - monPan.y;
+        monPan = { x: e.clientX, y: e.clientY };
+        fit = false;
+        applyTransform();
+      }
+      return;
+    }
     var p = toRemote(e.clientX, e.clientY);
     curX = p.x; curY = p.y;
     drawCursor();
@@ -588,12 +681,22 @@ if (!isTouch) {
   cv.addEventListener('mousedown', function (e) {
     if (!inputReady || busyOverlay()) return;
     e.preventDefault();
+    if (isMonitorMode()) {
+      monPan = { x: e.clientX, y: e.clientY };
+      cv.classList.add('panning');
+      return;
+    }
     var p = toRemote(e.clientX, e.clientY);
     curX = p.x; curY = p.y; sendMove();
     send({ t: 'btn', x: p.x, y: p.y, b: e.button, d: true });
   });
 
   window.addEventListener('mouseup', function (e) {
+    if (monPan) {
+      monPan = null;
+      cv.classList.remove('panning');
+    }
+    if (isMonitorMode()) return;
     if (!heldButtons[e.button]) return;
     var p = toRemote(e.clientX, e.clientY);
     curX = p.x; curY = p.y; sendMove();
@@ -604,7 +707,7 @@ if (!isTouch) {
 
   cv.addEventListener('wheel', function (e) {
     e.preventDefault();
-    if (e.ctrlKey) { zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.15 : 1 / 1.15); return; }
+    if (isMonitorMode() || e.ctrlKey) { zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.15 : 1 / 1.15); return; }
 
     var p = toRemote(e.clientX, e.clientY);
     send({ t: 'wheel', x: p.x, y: p.y, d: e.deltaY > 0 ? -120 : 120, h: false });
@@ -616,9 +719,8 @@ if (!isTouch) {
   window.addEventListener('keydown', function (e) {
     if (e.key === 'F11') return;
 
-    // 덮개가 떠 있는 동안에는 원격으로 넘기지 않는다. 넘기면 그때 누른 키가
-    // 엉뚱한 PC 에 들어가고, preventDefault 때문에 Tab 으로 고를 수도 없다.
-    if (busyOverlay()) return;
+    // 덮개가 떠 있거나 모니터링(보기 전용) 모드에서는 원격으로 키를 넘기지 않는다.
+    if (busyOverlay() || isMonitorMode()) return;
 
     e.preventDefault();
     if (e.isComposing || e.keyCode === 229) return;
@@ -626,7 +728,7 @@ if (!isTouch) {
   });
 
   window.addEventListener('keyup', function (e) {
-    if (busyOverlay()) return;
+    if (busyOverlay() || isMonitorMode()) return;
     e.preventDefault();
     if (e.isComposing || e.keyCode === 229) return;
     send({ t: 'key', vk: e.keyCode, d: false });
@@ -679,12 +781,12 @@ if (isTouch) {
       movedFar = false;
 
       // 직전 탭 직후에 다시 눌렀다면 "두 번 탭" 이다.
-      // 이때 손을 떼지 않고 움직이면 드래그가 된다.
-      pendingDouble = (Date.now() - lastTapAt) < DBL_MS;
+      // 이때 손을 떼지 않고 움직이면 드래그가 된다. (모니터링 모드에서는 드래그 입력 금지)
+      pendingDouble = !isMonitorMode() && (Date.now() - lastTapAt) < DBL_MS;
 
       if (pendingDouble) {
         holdTimer = setTimeout(function () {
-          if (!dragging) {
+          if (!dragging && !isMonitorMode()) {
             dragging = true;
             send({ t: 'btn', x: Math.round(curX), y: Math.round(curY), b: 0, d: true });
             if (navigator.vibrate) navigator.vibrate(20);
@@ -721,18 +823,22 @@ if (isTouch) {
       var dx = t.clientX - last.x, dy = t.clientY - last.y;
       last = { x: t.clientX, y: t.clientY };
 
-      if (startPt && Math.hypot(t.clientX - startPt.x, t.clientY - startPt.y) > TAP_SLOP) {
-        movedFar = true;
-        clearTimeout(holdTimer);
+      if (isMonitorMode()) {
+        offX += dx; offY += dy; fit = false; applyTransform();
+      } else {
+        if (startPt && Math.hypot(t.clientX - startPt.x, t.clientY - startPt.y) > TAP_SLOP) {
+          movedFar = true;
+          clearTimeout(holdTimer);
 
-        // 두 번째 탭에서 바로 끌기 시작하면 그것도 드래그로 본다.
-        if (pendingDouble && !dragging) {
-          dragging = true;
-          send({ t: 'btn', x: Math.round(curX), y: Math.round(curY), b: 0, d: true });
+          // 두 번째 탭에서 바로 끌기 시작하면 그것도 드래그로 본다.
+          if (pendingDouble && !dragging) {
+            dragging = true;
+            send({ t: 'btn', x: Math.round(curX), y: Math.round(curY), b: 0, d: true });
+          }
         }
-      }
 
-      moveBy(dx, dy);
+        moveBy(dx, dy);
+      }
     }
     else if (e.touches.length === 2 && twoStart) {
       var d2 = dist(e.touches[0], e.touches[1]);
@@ -750,7 +856,7 @@ if (isTouch) {
         // 벌리거나 오므리면 거리가 크게 변하고 중심은 별로 안 움직인다.
         // 나란히 밀면 그 반대다. 이 둘을 견줘서 한 번만 정하고, 뗄 때까지 바꾸지 않는다.
         if (dd > dm) gmode = G_ZOOM;
-        else gmode = Math.abs(dmy) > Math.abs(dmx) * 1.2 ? G_SCROLL : G_PAN;
+        else gmode = (!isMonitorMode() && Math.abs(dmy) > Math.abs(dmx) * 1.2) ? G_SCROLL : G_PAN;
       }
 
       var pdx = m2.x - twoPrev.m.x, pdy = m2.y - twoPrev.m.y;
@@ -792,22 +898,24 @@ if (isTouch) {
     if (e.touches.length === 0) {
       setGesturing(false);
 
-      if (dragging) {
-        endDrag();
-      }
-      else if (twoStart) {
-        // 두 손가락을 거의 움직이지 않고 뗐다 = 우클릭
-        if (gmode === G_NONE && Date.now() - twoStart.at < 350) click(2);
-        twoStart = null;
-      }
-      else if (startPt && !movedFar && Date.now() - startAt < TAP_MS) {
-        if (pendingDouble) {
-          // 빠르게 두 번 = 더블클릭
-          click(0); click(0);
-          lastTapAt = 0;
-        } else {
-          click(0);
-          lastTapAt = Date.now();
+      if (!isMonitorMode()) {
+        if (dragging) {
+          endDrag();
+        }
+        else if (twoStart) {
+          // 두 손가락을 거의 움직이지 않고 뗐다 = 우클릭
+          if (gmode === G_NONE && Date.now() - twoStart.at < 350) click(2);
+          twoStart = null;
+        }
+        else if (startPt && !movedFar && Date.now() - startAt < TAP_MS) {
+          if (pendingDouble) {
+            // 빠르게 두 번 = 더블클릭
+            click(0); click(0);
+            lastTapAt = 0;
+          } else {
+            click(0);
+            lastTapAt = Date.now();
+          }
         }
       }
 
@@ -1135,7 +1243,9 @@ var peerData = null;
 function busyOverlay() {
   return pick.classList.contains('on') ||
          document.getElementById('files').classList.contains('on') ||
-         document.getElementById('clip').classList.contains('on');
+         document.getElementById('clip').classList.contains('on') ||
+         document.getElementById('mediaModal').classList.contains('on') ||
+         document.getElementById('mediaPreview').classList.contains('on');
 }
 
 function picking() { return pick.classList.contains('on'); }
@@ -1143,28 +1253,51 @@ function picking() { return pick.classList.contains('on'); }
 /// 고르지 않고 물러난다. 이미 보고 있는 화면이 있을 때만 된다 -
 /// 아직 아무 데도 안 붙었는데 닫아 버리면 검은 화면만 남는다.
 function closePick() {
-  if (!alive) return;
+  if (!alive && !isFilesOnly()) return;
   pick.classList.remove('on');
 }
 
+function setPickMode(mode) {
+  pickSelectedMode = (mode === 'monitor' || mode === 'files') ? mode : 'control';
+  var ids = { control: 'pickModeControl', monitor: 'pickModeMonitor', files: 'pickModeFiles' };
+  for (var k in ids) {
+    var el = document.getElementById(ids[k]);
+    if (el) el.classList.toggle('sel', k === pickSelectedMode);
+  }
+}
+
 function showPick() {
-  if (!peerData) return;
+  var data = peerData || { self: location.host, peers: [] };
+  var hasPeers = !!(data.peers && data.peers.length);
+  setPickMode(viewMode);
 
   pickList.innerHTML = '';
-  document.getElementById('pickSub').textContent =
-    '이 PC 와 하위 PC ' + peerData.peers.length + '대';
+  document.getElementById('pickTitle').textContent = hasPeers
+    ? '접속 방식과 PC 를 선택하세요'
+    : '접속 방식을 선택하세요';
+  document.getElementById('pickSub').textContent = hasPeers
+    ? ('이 PC 와 하위 PC ' + data.peers.length + '대')
+    : (data.self || location.host);
 
-  document.getElementById('pickNote').innerHTML = alive
-    ? '바깥을 누르면 보던 화면으로 돌아갑니다.'
-    : '하위 PC 는 이 PC 를 거쳐 연결됩니다.<br>접속하면 그 PC 화면에도 표시됩니다.';
+  var pcTitle = document.getElementById('pickPcTitle');
+  pcTitle.hidden = !hasPeers;
+  pickList.hidden = !hasPeers;
 
-  addPc(0, peerData.self, '이 PC (' + location.host + ')', true, true);
+  var activeSession = alive || isFilesOnly();
+  document.getElementById('pickNote').innerHTML = activeSession
+    ? '바깥을 누르거나 Esc 를 누르면 현재 작업으로 돌아갑니다.'
+    : (hasPeers
+        ? '방식을 고른 뒤 접속할 PC 를 누르세요. 하위 PC 는 이 PC 를 거쳐 연결됩니다.'
+        : '원하는 접속 방식을 누르면 바로 시작됩니다. 접속 후에도 상단에서 전환할 수 있습니다.');
 
-  for (var i = 0; i < peerData.peers.length; i++) {
-    var p = peerData.peers[i];
-    addPc(p.id, p.name,
-          p.pw ? p.addr : p.addr + '  — 비밀번호가 저장되어 있지 않습니다',
-          false, p.pw);
+  if (hasPeers) {
+    addPc(0, data.self || location.host, '이 PC (' + location.host + ')', true, true);
+    for (var i = 0; i < data.peers.length; i++) {
+      var p = data.peers[i];
+      addPc(p.id, p.name,
+            p.pw ? p.addr : p.addr + '  — 비밀번호가 저장되어 있지 않습니다',
+            false, p.pw);
+    }
   }
 
   resetInput(true);
@@ -1200,16 +1333,47 @@ function addPc(id, name, sub, self, ok) {
   if (ok) {
     b.addEventListener('click', function () {
       pick.classList.remove('on');
-      if (id !== curPc || !alive) switchTo(id);
+      if (id !== curPc || pickSelectedMode !== viewMode || (!alive && !isFilesOnly()))
+        switchTo(id, pickSelectedMode);
     });
   }
 
   pickList.appendChild(b);
 }
 
+function bindPickMode(id, mode) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('click', function () {
+    setPickMode(mode);
+    var hasPeers = !!(peerData && peerData.peers && peerData.peers.length);
+    if (!hasPeers) {
+      pick.classList.remove('on');
+      if (mode !== viewMode || (!alive && !isFilesOnly())) switchTo(0, mode);
+    }
+  });
+}
+bindPickMode('pickModeControl', 'control');
+bindPickMode('pickModeMonitor', 'monitor');
+bindPickMode('pickModeFiles', 'files');
+
 document.getElementById('bPc').addEventListener('click', function () {
   clearMods();                          // 갈아타기 전에 눌린 조합키를 푼다
   showPick();
+});
+
+document.getElementById('bMode').addEventListener('click', function () {
+  if (!alive || isFilesOnly()) return;
+  var next = isMonitorMode() ? 'control' : 'monitor';
+  if (next === 'monitor') resetInput(true);
+  viewMode = next;
+  syncViewModeUi();
+  if (ws && ws.readyState === 1) {
+    try { ws.send(JSON.stringify({ t: 'mode', v: next })); } catch (e) { }
+  }
+  flash(next === 'monitor'
+    ? '모니터링 모드로 전환했습니다 (마우스·키보드 입력 차단)'
+    : '원격 제어 모드로 전환했습니다');
 });
 
 // 카드 바깥을 누르거나 Esc 를 누르면 물러난다.
@@ -1218,31 +1382,39 @@ window.addEventListener('keydown', function (e) {
   if (picking() && e.key === 'Escape') closePick();
 });
 
-// 하위 PC 가 있는지 먼저 물어본다.
-//
-// 없으면 고르는 창을 띄우지 않고 바로 붙는다. 고를 것이 하나뿐인데 매번 누르게
-// 하면 걸리적거리기만 한다. 브릿지를 안 쓰는 PC 는 예전과 똑같이 동작한다.
+function queryMode() {
+  try {
+    var m = /[?&]mode=(control|monitor|files)(?:&|$)/i.exec(location.search || '');
+    return m ? m[1].toLowerCase() : '';
+  } catch (e) { return ''; }
+}
+
+// 접속 시작: PC 목록을 확인한 뒤 원격 제어 / 모니터링 / 파일 탐색만 선택 화면을 보여 준다.
 function start() {
   var r = new XMLHttpRequest();
   r.open('GET', '/peers', true);
   r.timeout = 6000;
 
+  function openEntry() {
+    if (!peerData) peerData = { self: location.host, peers: [] };
+    hideMsg();
+    var preset = queryMode();
+    if (preset && !(peerData.peers && peerData.peers.length)) {
+      switchTo(0, preset);
+      return;
+    }
+    if (preset) pickSelectedMode = preset;
+    showPick();
+  }
+
   r.onload = function () {
     try { peerData = JSON.parse(r.responseText); }
     catch (e) { peerData = null; }
-
-    if (peerData && peerData.peers && peerData.peers.length) {
-      document.getElementById('bPc').hidden = false;
-      hideMsg();
-      showPick();
-    }
-    else connect();
+    openEntry();
   };
 
-  // 목록을 못 받아도 이 PC 는 볼 수 있어야 한다. 브릿지 때문에 본래 기능까지
-  // 못 쓰게 되면 안 된다.
-  r.onerror = function () { connect(); };
-  r.ontimeout = function () { connect(); };
+  r.onerror = openEntry;
+  r.ontimeout = openEntry;
   r.send();
 }
 
@@ -1321,14 +1493,15 @@ function gotClip(text) {
 /// 전체 화면 덮개(#msg)를 쓰면 안 된다. 클립보드는 자주 누르는데 그때마다 화면이
 /// 2초씩 가려지면 못 쓴다. 아래쪽에 작게 얹고 클릭도 통과시킨다.
 var toastT = null;
-function flash(s) {
+function flash(s, ms) {
   var t = document.getElementById('toast');
   t.textContent = s;
   t.classList.add('on');
 
   if (toastT) clearTimeout(toastT);
-  toastT = setTimeout(function () { t.classList.remove('on'); }, 2400);
+  toastT = setTimeout(function () { t.classList.remove('on'); }, ms || 2400);
 }
+function toast(s, ms) { flash(s, ms); }
 
 // ---------------------------------------------------------------- 파일
 //
@@ -1413,9 +1586,14 @@ function pickClear() {
 function syncPick() {
   var n = picked.length;
   var btn = document.getElementById('fsGet');
+  var delBtn = document.getElementById('fsDel');
 
   btn.hidden = n === 0;
   btn.textContent = n === 1 ? '고른 것 받기' : '고른 ' + n + '개 받기';
+  if (delBtn) {
+    delBtn.hidden = n === 0;
+    delBtn.textContent = n === 1 ? '고른 것 삭제' : '고른 ' + n + '개 삭제';
+  }
 
   var all = document.getElementById('fsAll');
   all.checked = n > 0 && n === fsList.children.length;
@@ -1495,6 +1673,18 @@ function draw(items) {
           location.href = '/fs/tar?' + q({ p: it.p });
         });
         row.appendChild(tar);
+      }
+
+      if (!isDrive) {
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'del';
+        del.textContent = '삭제';
+        del.addEventListener('click', function (e) {
+          e.stopPropagation();
+          fsDeleteItems([it]);
+        });
+        row.appendChild(del);
       }
 
       row.addEventListener('click', function () {
@@ -1593,7 +1783,69 @@ document.getElementById('bFiles').addEventListener('click', function () {
   if (!fsCur) fsGo('');
 });
 
-document.getElementById('fsClose').addEventListener('click', function () { fsBox.classList.remove('on'); });
+function fsDeleteItems(items) {
+  if (!items || !items.length) return;
+  if (uploadJob) { fsMsg('업로드가 진행 중입니다. 완료 후 삭제해 주세요.', true); return; }
+
+  var hasDir = items.some(function (x) { return x.d; });
+  var label = items.length === 1
+    ? ('"' + items[0].n + '"' + (items[0].d ? ' 폴더' : ' 파일'))
+    : (items.length + '개 항목');
+  var warn = hasDir ? '\n폴더 안의 모든 하위 파일도 영구 삭제됩니다.' : '\n삭제한 파일은 복구할 수 없습니다.';
+  if (!confirm(label + '을(를) 원격 PC 에서 영구 삭제하시겠습니까?' + warn)) return;
+
+  var paths = [];
+  for (var i = 0; i < items.length; i++) paths.push(items[i].p);
+  var pc = curPc;
+  var dir = fsCur;
+  fsMsg('삭제 중… ' + paths.length + '개');
+
+  var r = new XMLHttpRequest();
+  r.timeout = 60000;
+  r.onload = function () {
+    if (pc !== curPc) return;
+    var d = null;
+    try { d = JSON.parse(r.responseText); } catch (e) { }
+    if (!d) { fsMsg('삭제 응답을 해석하지 못했습니다 (' + r.status + ')', true); return; }
+    if (d.failed > 0) {
+      var errText = (d.errors && d.errors.length) ? d.errors[0] : (d.err || '일부 항목을 삭제하지 못했습니다.');
+      fsMsg((d.deleted || 0) + '개 삭제 · ' + d.failed + '개 실패 — ' + errText, true);
+    } else if (d.ok) {
+      fsMsg((d.deleted || paths.length) + '개 항목을 삭제했습니다.');
+      flash((d.deleted || paths.length) + '개 항목을 삭제했습니다.');
+    } else {
+      fsMsg(d.err || '삭제하지 못했습니다.', true);
+    }
+    if (dir === fsCur) fsGo(fsCur);
+  };
+  r.onerror = function () { fsMsg('연결하지 못했습니다.', true); };
+  r.ontimeout = function () { fsMsg('삭제 응답 시간이 초과되었습니다.', true); };
+  try {
+    r.open('POST', '/fs/delete' + (curPc ? ('?pc=' + curPc) : ''), true);
+    if (r.setRequestHeader) {
+      r.setRequestHeader('X-RC-Fs', '1');
+      r.setRequestHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+    r.send(JSON.stringify({ paths: paths }));
+  } catch (e) {
+    fsMsg('삭제 요청을 보내지 못했습니다: ' + e.message, true);
+  }
+}
+
+document.getElementById('fsDel').addEventListener('click', function () {
+  fsDeleteItems(picked.slice());
+});
+
+document.getElementById('fsClose').addEventListener('click', function () {
+  if (isFilesOnly()) { showPick(); return; }
+  fsBox.classList.remove('on');
+});
+document.getElementById('fsModeSwitch').addEventListener('click', function () {
+  showPick();
+});
+document.getElementById('fsLogout').addEventListener('click', function () {
+  location.href = '/logout';
+});
 document.getElementById('fsHome').addEventListener('click', function () { fsGo(''); });
 
 document.getElementById('fsUp').addEventListener('click', function () {
@@ -1837,6 +2089,547 @@ function uploadNext(job) {
     }
   } catch (error) { stop('보내지 못했습니다: ' + error.message); }
 }
+
+// ---------------------------------------------------------------- 화면 녹화 / 캡처
+
+var bRec = document.getElementById('bRec');
+var bCap = document.getElementById('bCap');
+var bMedia = document.getElementById('bMedia');
+var mediaModal = document.getElementById('mediaModal');
+var mediaPreview = document.getElementById('mediaPreview');
+var mediaPreviewBody = document.getElementById('mediaPreviewBody');
+var mediaPreviewTitle = document.getElementById('mediaPreviewTitle');
+var mediaPreviewDl = document.getElementById('mediaPreviewDl');
+
+var mdTabRec = document.getElementById('mdTabRec');
+var mdTabCap = document.getElementById('mdTabCap');
+var mdPaneRec = document.getElementById('mdPaneRec');
+var mdPaneCap = document.getElementById('mdPaneCap');
+
+var recDurPreset = document.getElementById('recDurPreset');
+var recDurMin = document.getElementById('recDurMin');
+var recMaxMb = document.getElementById('recMaxMb');
+var recOverflow = document.getElementById('recOverflow');
+var recQuality = document.getElementById('recQuality');
+var recFps = document.getElementById('recFps');
+var recSysAudio = document.getElementById('recSysAudio');
+var recMic = document.getElementById('recMic');
+var recContinuous = document.getElementById('recContinuous');
+var recAutoDl = document.getElementById('recAutoDl');
+var recCfgMsg = document.getElementById('recCfgMsg');
+
+var capMaxCount = document.getElementById('capMaxCount');
+var capPolicy = document.getElementById('capPolicy');
+var capFormat = document.getElementById('capFormat');
+var capAutoDl = document.getElementById('capAutoDl');
+var capCfgMsg = document.getElementById('capCfgMsg');
+
+var recState = {
+  recording: false,
+  file: '',
+  elapsedSec: 0,
+  remainingSec: 0,
+  durationMin: 0,
+  continuous: false,
+  currentBytes: 0,
+  encoder: '',
+  audioNote: '',
+  lastCompletedFile: '',
+  lastCompletedAt: 0,
+  recordingCount: 0,
+  recordingTotalBytes: 0,
+  captureCount: 0,
+  captureTotalBytes: 0,
+  settings: {
+    durationMin: 0,
+    continuous: false,
+    systemAudio: true,
+    microphone: false,
+    fps: 15,
+    quality: 'medium',
+    maxStorageMB: 2048,
+    overflowPolicy: 'ring',
+    recordAutoDownload: true,
+    captureMaxCount: 50,
+    capturePolicy: 'fifo',
+    captureFormat: 'png',
+    captureAutoDownload: true
+  }
+};
+
+var recPollTimer = 0;
+var recBusy = false;
+var capBusy = false;
+var recActiveTab = 'rec';
+var recSeenCompleted = '';
+var recInitialized = false;
+var recSettingsSynced = false;
+var recPreviewUrl = '';
+
+function recFmtSec(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  var h = Math.floor(sec / 3600);
+  var m = Math.floor((sec % 3600) / 60);
+  var s = sec % 60;
+  function p(n) { return (n < 10 ? '0' : '') + n; }
+  return h > 0 ? (h + ':' + p(m) + ':' + p(s)) : (p(m) + ':' + p(s));
+}
+
+function recFileUrl(kind, name, inlineView, pc) {
+  var params = { kind: kind, name: name };
+  if (inlineView) params.inline = 1;
+  return '/rec/file?' + q(params, pc);
+}
+
+function recTriggerDownload(kind, name, pc) {
+  if (!name) return;
+  location.href = recFileUrl(kind, name, false, pc);
+}
+
+function recHttp(method, path, payload, onDone) {
+  var pc = curPc;
+  var r = new XMLHttpRequest();
+  r.timeout = 20000;
+  r.onload = function () {
+    if (pc !== curPc) return;
+    var d = null;
+    try { d = JSON.parse(r.responseText); } catch (e) { }
+    if (!d) { onDone(null, '서버 응답을 해석하지 못했습니다 (' + r.status + ')'); return; }
+    onDone(d, d.ok === false ? (d.err || '요청을 처리하지 못했습니다.') : '');
+  };
+  r.onerror = function () { if (pc === curPc) onDone(null, '연결하지 못했습니다.'); };
+  r.ontimeout = function () { if (pc === curPc) onDone(null, '응답 시간이 초과되었습니다.'); };
+  try {
+    var sep = path.indexOf('?') >= 0 ? '&' : '?';
+    var url = curPc ? (path + sep + 'pc=' + curPc) : path;
+    r.open(method, url, true);
+    if (method === 'POST' && r.setRequestHeader) {
+      r.setRequestHeader('X-RC-Rec', '1');
+      r.setRequestHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+    r.send(payload ? JSON.stringify(payload) : null);
+  } catch (e) {
+    onDone(null, e.message || '요청을 보내지 못했습니다.');
+  }
+}
+
+function recSyncFormFromSettings(s) {
+  if (!s) return;
+  var dur = parseInt(s.durationMin, 10) || 0;
+  recDurMin.value = String(dur);
+  var presets = ['0', '5', '10', '30', '60', '120'];
+  recDurPreset.value = presets.indexOf(String(dur)) >= 0 ? String(dur) : '-1';
+  recMaxMb.value = String(s.maxStorageMB || 2048);
+  recOverflow.value = s.overflowPolicy === 'stop' ? 'stop' : 'ring';
+  recQuality.value = s.quality || 'medium';
+  recFps.value = String(s.fps || 15);
+  recSysAudio.checked = !!s.systemAudio;
+  recMic.checked = !!s.microphone;
+  recContinuous.checked = !!s.continuous;
+  recAutoDl.checked = s.recordAutoDownload !== false;
+
+  capMaxCount.value = String(s.captureMaxCount || 50);
+  capPolicy.value = s.capturePolicy === 'ring' ? 'ring' : 'fifo';
+  capFormat.value = s.captureFormat === 'jpg' ? 'jpg' : 'png';
+  capAutoDl.checked = s.captureAutoDownload !== false;
+  recSettingsSynced = true;
+}
+
+function recReadFormSettings() {
+  var dur = parseInt(recDurMin.value, 10);
+  if (isNaN(dur) || dur < 0) dur = 0;
+  if (dur > 1440) dur = 1440;
+  var maxMb = parseInt(recMaxMb.value, 10);
+  if (isNaN(maxMb) || maxMb < 50) maxMb = 50;
+  var maxCap = parseInt(capMaxCount.value, 10);
+  if (isNaN(maxCap) || maxCap < 1) maxCap = 1;
+  return {
+    durationMin: dur,
+    continuous: !!recContinuous.checked,
+    systemAudio: !!recSysAudio.checked,
+    microphone: !!recMic.checked,
+    fps: parseInt(recFps.value, 10) || 15,
+    quality: recQuality.value || 'medium',
+    maxStorageMB: maxMb,
+    overflowPolicy: recOverflow.value === 'stop' ? 'stop' : 'ring',
+    recordAutoDownload: !!recAutoDl.checked,
+    captureMaxCount: maxCap,
+    capturePolicy: capPolicy.value === 'ring' ? 'ring' : 'fifo',
+    captureFormat: capFormat.value === 'jpg' ? 'jpg' : 'png',
+    captureAutoDownload: !!capAutoDl.checked
+  };
+}
+
+function recRenderStatus() {
+  var on = !!recState.recording;
+  bRec.classList.toggle('rec-on', on);
+  if (on) {
+    var timeLabel = recFmtSec(recState.elapsedSec);
+    if (recState.durationMin > 0) timeLabel += '/' + recFmtSec(recState.durationMin * 60);
+    bRec.textContent = '■ 녹화 ' + timeLabel;
+  } else {
+    bRec.textContent = '● 녹화';
+  }
+
+  var toggleBtn = document.getElementById('mdRecToggle');
+  toggleBtn.classList.toggle('rec-on', on);
+  toggleBtn.textContent = on ? '■ 녹화 중지 및 저장' : '● 녹화 시작';
+
+  var stEl = document.getElementById('mdRecState');
+  var subEl = document.getElementById('mdRecSub');
+  if (on) {
+    var headline = '녹화 진행 중 · ' + recFmtSec(recState.elapsedSec);
+    if (recState.durationMin > 0) {
+      headline += ' (남은 시간 ' + recFmtSec(recState.remainingSec) + (recState.continuous ? ' · 연속 분할' : '') + ')';
+    }
+    stEl.textContent = headline;
+    var parts = [];
+    if (recState.file) parts.push(recState.file);
+    parts.push(bytes(recState.currentBytes || 0));
+    if (recState.encoder) parts.push(recState.encoder);
+    if (recState.audioNote) parts.push(recState.audioNote);
+    subEl.textContent = parts.join(' · ');
+  } else {
+    stEl.textContent = recState.lastNotice || '녹화 대기 중';
+    subEl.textContent = recState.lastError
+      ? ('오류: ' + recState.lastError)
+      : '전원 차단·비정상 종료 시에도 직전 2초 단위까지 자동 보존됩니다 (fMP4).';
+  }
+
+  var maxBytes = (recState.settings.maxStorageMB || 2048) * 1024 * 1024;
+  var usedBytes = recState.recordingTotalBytes || 0;
+  var pct = maxBytes > 0 ? Math.min(100, Math.round(usedBytes / maxBytes * 100)) : 0;
+  document.getElementById('recUsageText').textContent =
+    '저장된 녹화: ' + (recState.recordingCount || 0) + '개 · ' + bytes(usedBytes) + ' / ' + bytes(maxBytes) + ' (' + pct + '%)';
+  var bar = document.getElementById('recUsageBar');
+  bar.style.width = pct + '%';
+  bar.className = pct >= 90 ? 'full' : (pct >= 75 ? 'warn' : '');
+
+  var capMax = recState.settings.captureMaxCount || 50;
+  var capPol = recState.settings.capturePolicy === 'ring' ? '링 덮어쓰기' : '오래된 파일 삭제';
+  document.getElementById('mdCapState').textContent =
+    '저장된 캡처: ' + (recState.captureCount || 0) + ' / ' + capMax + '장 (' + capPol + ')';
+  document.getElementById('capUsageText').textContent =
+    '저장된 캡처: ' + (recState.captureCount || 0) + '개 · ' + bytes(recState.captureTotalBytes || 0);
+}
+
+function recSchedulePoll() {
+  if (recPollTimer) { clearTimeout(recPollTimer); recPollTimer = 0; }
+  if (recState.recording || mediaModal.classList.contains('on')) {
+    recPollTimer = setTimeout(function () {
+      recPollTimer = 0;
+      recRefreshStatus(false);
+    }, 1000);
+  }
+}
+
+function recApplyStatus(d, syncForm) {
+  if (!d) return;
+  var wasRecording = recState.recording;
+  var completedKey = (d.lastCompletedFile || '') + ':' + (d.lastCompletedAt || 0);
+
+  recState.recording = !!d.recording;
+  recState.file = d.file || '';
+  recState.elapsedSec = d.elapsedSec || 0;
+  recState.remainingSec = d.remainingSec || 0;
+  recState.durationMin = d.durationMin || 0;
+  recState.continuous = !!d.continuous;
+  recState.currentBytes = d.currentBytes || 0;
+  recState.encoder = d.encoder || '';
+  recState.audioNote = d.audioNote || '';
+  recState.lastCompletedFile = d.lastCompletedFile || '';
+  recState.lastCompletedAt = d.lastCompletedAt || 0;
+  recState.lastNotice = d.lastNotice || '';
+  recState.lastError = d.lastError || '';
+  recState.recordingCount = d.recordingCount || 0;
+  recState.recordingTotalBytes = d.recordingTotalBytes || 0;
+  recState.captureCount = d.captureCount || 0;
+  recState.captureTotalBytes = d.captureTotalBytes || 0;
+  if (d.settings) {
+    recState.settings = d.settings;
+    if (syncForm || !recSettingsSynced) recSyncFormFromSettings(d.settings);
+  }
+
+  if (!recInitialized) {
+    recInitialized = true;
+    recSeenCompleted = completedKey;
+  } else if (wasRecording && !recState.recording && d.lastCompletedFile && completedKey !== recSeenCompleted) {
+    recSeenCompleted = completedKey;
+    toast(d.lastNotice || ('녹화 저장 완료: ' + d.lastCompletedFile), 3200);
+    if (recState.settings && recState.settings.recordAutoDownload)
+      recTriggerDownload('recordings', d.lastCompletedFile, curPc);
+    if (mediaModal.classList.contains('on')) recLoadList('recordings');
+  } else if (completedKey !== recSeenCompleted && d.lastCompletedFile) {
+    recSeenCompleted = completedKey;
+    if (mediaModal.classList.contains('on')) recLoadList('recordings');
+  }
+
+  recRenderStatus();
+  recSchedulePoll();
+}
+
+function recRefreshStatus(syncForm) {
+  recHttp('GET', '/rec/status', null, function (d) {
+    if (d && d.ok) recApplyStatus(d, !!syncForm);
+  });
+}
+
+function recOnSwitchPc() {
+  if (recPollTimer) { clearTimeout(recPollTimer); recPollTimer = 0; }
+  mediaModal.classList.remove('on');
+  recClosePreview();
+  recState.recording = false;
+  recInitialized = false;
+  recSettingsSynced = false;
+  recSeenCompleted = '';
+  recRenderStatus();
+}
+
+function recToggleRecord(fromModal) {
+  if (recBusy) return;
+  recBusy = true;
+  if (recState.recording) {
+    toast('녹화를 저장하는 중…', 2000);
+    recHttp('POST', '/rec/stop', {}, function (d, err) {
+      recBusy = false;
+      if (err || !d || !d.ok) { toast(err || '녹화를 중지하지 못했습니다.', 3000); return; }
+      if (d.status) {
+        recSeenCompleted = (d.status.lastCompletedFile || '') + ':' + (d.status.lastCompletedAt || 0);
+        recApplyStatus(d.status, false);
+      }
+      if (d.file) {
+        toast('녹화 저장 완료: ' + d.file + ' (' + bytes(d.size || 0) + ')', 3200);
+        if (recState.settings && recState.settings.recordAutoDownload)
+          recTriggerDownload('recordings', d.file, curPc);
+      } else {
+        toast('녹화가 중지되었습니다.', 2400);
+      }
+      if (mediaModal.classList.contains('on')) recLoadList('recordings');
+    });
+  } else {
+    var payload = fromModal ? recReadFormSettings() : {};
+    payload.screen = curScreen;
+    toast('화면 녹화를 시작합니다…', 1800);
+    recHttp('POST', '/rec/start', payload, function (d, err) {
+      recBusy = false;
+      if (err || !d || !d.ok) { toast(err || '녹화를 시작하지 못했습니다.', 3500); return; }
+      if (d.status) recApplyStatus(d.status, true);
+      var msgText = '화면 녹화 시작';
+      if (recState.durationMin > 0) msgText += ' (' + recState.durationMin + '분' + (recState.continuous ? ' 연속' : '') + ')';
+      if (recState.audioNote) msgText += ' · ' + recState.audioNote;
+      toast(msgText, 3000);
+      if (mediaModal.classList.contains('on')) recLoadList('recordings');
+    });
+  }
+}
+
+function recTakeCapture() {
+  if (capBusy) return;
+  capBusy = true;
+  recHttp('POST', '/rec/capture', { screen: curScreen }, function (d, err) {
+    capBusy = false;
+    if (err || !d || !d.ok || !d.item) { toast(err || '화면 캡처에 실패했습니다.', 3200); return; }
+    if (d.status) recApplyStatus(d.status, false);
+    toast('캡처 저장됨: ' + d.item.name + ' (' + d.count + '/' + d.maxCount + ')', 2600);
+    if (recState.settings && recState.settings.captureAutoDownload)
+      recTriggerDownload('captures', d.item.name, curPc);
+    if (mediaModal.classList.contains('on')) recLoadList('captures');
+  });
+}
+
+function recOpenPreview(kind, name) {
+  var pc = curPc;
+  recPreviewUrl = recFileUrl(kind, name, false, pc);
+  var inlineUrl = recFileUrl(kind, name, true, pc);
+  mediaPreviewTitle.textContent = name;
+  mediaPreviewBody.innerHTML = '';
+  if (kind === 'recordings') {
+    var v = document.createElement('video');
+    v.controls = true;
+    v.autoplay = true;
+    v.src = inlineUrl;
+    mediaPreviewBody.appendChild(v);
+  } else {
+    var img = document.createElement('img');
+    img.src = inlineUrl;
+    img.alt = name;
+    mediaPreviewBody.appendChild(img);
+  }
+  mediaPreview.classList.add('on');
+}
+
+function recClosePreview() {
+  mediaPreview.classList.remove('on');
+  mediaPreviewBody.innerHTML = '';
+  recPreviewUrl = '';
+}
+
+function recLoadList(kind) {
+  var box = document.getElementById(kind === 'recordings' ? 'recList' : 'capList');
+  box.innerHTML = '<div class="md-empty">목록을 불러오는 중…</div>';
+  var pc = curPc;
+  recHttp('GET', '/rec/list?kind=' + encodeURIComponent(kind), null, function (d, err) {
+    if (pc !== curPc) return;
+    if (err || !d || !d.ok) {
+      box.innerHTML = '<div class="md-empty">' + (err || '목록을 불러오지 못했습니다.') + '</div>';
+      return;
+    }
+    var items = d.items || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="md-empty">' + (kind === 'recordings' ? '저장된 녹화 파일이 없습니다.' : '저장된 캡처 이미지가 없습니다.') + '</div>';
+      return;
+    }
+    box.innerHTML = '';
+    items.forEach(function (it) {
+      var row = document.createElement('div');
+      row.className = 'md-row';
+
+      if (kind === 'captures') {
+        var thumb = document.createElement('img');
+        thumb.className = 'thumb';
+        thumb.src = recFileUrl('captures', it.name, true, pc);
+        thumb.alt = it.name;
+        thumb.addEventListener('click', function () { recOpenPreview('captures', it.name); });
+        row.appendChild(thumb);
+      }
+
+      var info = document.createElement('div');
+      info.className = 'info';
+      var nm = document.createElement('div');
+      nm.className = 'nm';
+      nm.textContent = it.name;
+      if (it.active) {
+        var badge = document.createElement('span');
+        badge.className = 'md-badge';
+        badge.textContent = '녹화 중';
+        nm.appendChild(badge);
+      }
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = bytes(it.size || 0) + ' · ' + when(it.time || 0);
+      info.appendChild(nm);
+      info.appendChild(meta);
+      row.appendChild(info);
+
+      if (!it.active) {
+        var bView = document.createElement('button');
+        bView.className = 'btn';
+        bView.textContent = kind === 'recordings' ? '재생' : '보기';
+        bView.addEventListener('click', function () { recOpenPreview(kind, it.name); });
+        row.appendChild(bView);
+      }
+
+      var bDl = document.createElement('button');
+      bDl.className = 'btn on';
+      bDl.textContent = '받기';
+      bDl.addEventListener('click', function () { recTriggerDownload(kind, it.name, pc); });
+      row.appendChild(bDl);
+
+      if (!it.active) {
+        var bDel = document.createElement('button');
+        bDel.className = 'btn danger';
+        bDel.textContent = '삭제';
+        bDel.addEventListener('click', function () {
+          recHttp('POST', '/rec/delete', { kind: kind, name: it.name }, function (res, derr) {
+            if (derr || !res || !res.ok) { toast(derr || '삭제하지 못했습니다.', 2800); return; }
+            if (res.status) recApplyStatus(res.status, false);
+            recLoadList(kind);
+          });
+        });
+        row.appendChild(bDel);
+      }
+
+      box.appendChild(row);
+    });
+  });
+}
+
+function recSetTab(tab) {
+  recActiveTab = tab;
+  mdTabRec.classList.toggle('on', tab === 'rec');
+  mdTabCap.classList.toggle('on', tab === 'cap');
+  mdPaneRec.hidden = tab !== 'rec';
+  mdPaneCap.hidden = tab !== 'cap';
+  recLoadList(tab === 'rec' ? 'recordings' : 'captures');
+}
+
+function recSaveSettings(msgEl) {
+  var payload = recReadFormSettings();
+  msgEl.textContent = '저장 중…';
+  recHttp('POST', '/rec/settings', payload, function (d, err) {
+    if (err || !d || !d.ok) { msgEl.textContent = err || '저장 실패'; return; }
+    if (d.status) recApplyStatus(d.status, true);
+    msgEl.textContent = '설정이 저장되고 용량/수량 정책이 적용되었습니다.';
+    recLoadList(recActiveTab === 'rec' ? 'recordings' : 'captures');
+  });
+}
+
+bRec.addEventListener('click', function () { recToggleRecord(false); });
+document.getElementById('mdRecToggle').addEventListener('click', function () { recToggleRecord(true); });
+bCap.addEventListener('click', recTakeCapture);
+document.getElementById('mdCapNow').addEventListener('click', recTakeCapture);
+
+bMedia.addEventListener('click', function () {
+  clearMods();
+  resetInput(true);
+  mediaModal.classList.add('on');
+  recCfgMsg.textContent = '';
+  capCfgMsg.textContent = '';
+  recRefreshStatus(true);
+  recSetTab(recActiveTab);
+});
+
+document.getElementById('mdClose').addEventListener('click', function () {
+  mediaModal.classList.remove('on');
+  recSchedulePoll();
+});
+
+document.getElementById('mdRefresh').addEventListener('click', function () {
+  recRefreshStatus(true);
+  recLoadList(recActiveTab === 'rec' ? 'recordings' : 'captures');
+});
+
+mdTabRec.addEventListener('click', function () { recSetTab('rec'); });
+mdTabCap.addEventListener('click', function () { recSetTab('cap'); });
+
+recDurPreset.addEventListener('change', function () {
+  var v = parseInt(recDurPreset.value, 10);
+  if (!isNaN(v) && v >= 0) recDurMin.value = String(v);
+});
+
+recDurMin.addEventListener('input', function () {
+  var presets = ['0', '5', '10', '30', '60', '120'];
+  recDurPreset.value = presets.indexOf(String(recDurMin.value)) >= 0 ? String(recDurMin.value) : '-1';
+});
+
+document.getElementById('recSaveCfg').addEventListener('click', function () { recSaveSettings(recCfgMsg); });
+document.getElementById('capSaveCfg').addEventListener('click', function () { recSaveSettings(capCfgMsg); });
+
+document.getElementById('recDeleteAll').addEventListener('click', function () {
+  if (!confirm('저장된 녹화 파일을 모두 삭제하시겠습니까? (현재 녹화 중인 파일은 유지됩니다)')) return;
+  recHttp('POST', '/rec/delete', { kind: 'recordings', all: true }, function (d, err) {
+    if (err || !d || !d.ok) { toast(err || '삭제하지 못했습니다.', 2800); return; }
+    if (d.status) recApplyStatus(d.status, false);
+    toast('녹화 ' + (d.deleted || 0) + '개를 삭제했습니다.', 2200);
+    recLoadList('recordings');
+  });
+});
+
+document.getElementById('capDeleteAll').addEventListener('click', function () {
+  if (!confirm('저장된 캡처 이미지를 모두 삭제하시겠습니까?')) return;
+  recHttp('POST', '/rec/delete', { kind: 'captures', all: true }, function (d, err) {
+    if (err || !d || !d.ok) { toast(err || '삭제하지 못했습니다.', 2800); return; }
+    if (d.status) recApplyStatus(d.status, false);
+    toast('캡처 ' + (d.deleted || 0) + '개를 삭제했습니다.', 2200);
+    recLoadList('captures');
+  });
+});
+
+mediaPreviewDl.addEventListener('click', function () {
+  if (recPreviewUrl) location.href = recPreviewUrl;
+});
+document.getElementById('mediaPreviewClose').addEventListener('click', recClosePreview);
+mediaPreview.addEventListener('click', function (e) { if (e.target === mediaPreview) recClosePreview(); });
 
 // 서비스 워커. 캐시는 하지 않고 설치만 되게 한다 (/sw.js 주석 참고).
 // http 로 들어오면 보안 컨텍스트가 아니라 등록 자체가 거부된다 - 그래도 괜찮다.

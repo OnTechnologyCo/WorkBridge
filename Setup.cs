@@ -82,7 +82,7 @@ namespace WorkBridgeSetup
 
         internal const string Product = "WorkBridge";
 
-        internal const string Version = "1.9.9";
+        internal const string Version = "1.10.0";
 
         internal const string ExeName = "WorkBridge.exe";
 

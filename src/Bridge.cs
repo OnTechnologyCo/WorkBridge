@@ -441,7 +441,7 @@ namespace WorkBridge
         /// </summary>
         internal static bool Http(NetworkStream browser, Peer p, string method, string path,
                                   string query, string range, string contentType, string uploadMarker, long bodyLen,
-                                  byte[] preRead, string userIp, out string why)
+                                  byte[] preRead, string userIp, out string why, string recMarker = null, string fsMarker = null)
         {
             why = "";
 
@@ -458,7 +458,7 @@ namespace WorkBridge
             }
 
             bool retry;
-            bool ok = HttpOnce(browser, p, method, path, query, range, contentType, uploadMarker, bodyLen,
+            bool ok = HttpOnce(browser, p, method, path, query, range, contentType, uploadMarker, recMarker, fsMarker, bodyLen,
                                preRead, userIp, token, out retry, out why);
 
             if (ok || !retry || fresh) return ok;
@@ -474,12 +474,12 @@ namespace WorkBridge
             Remember(p, token);
 
             bool dummy;
-            return HttpOnce(browser, p, method, path, query, range, contentType, uploadMarker, bodyLen,
+            return HttpOnce(browser, p, method, path, query, range, contentType, uploadMarker, recMarker, fsMarker, bodyLen,
                             preRead, userIp, token, out dummy, out why);
         }
 
         private static bool HttpOnce(NetworkStream browser, Peer p, string method, string path,
-                                     string query, string range, string contentType, string uploadMarker, long bodyLen,
+                                     string query, string range, string contentType, string uploadMarker, string recMarker, string fsMarker, long bodyLen,
                                      byte[] preRead, string userIp, string token, out bool retry, out string why)
         {
             retry = false;
@@ -518,6 +518,8 @@ namespace WorkBridge
                         req.Append("Content-Type: ").Append(contentType.Replace("\r", "").Replace("\n", "")).Append("\r\n");
 
                     if (uploadMarker == "1") req.Append("X-RC-Upload: 1\r\n");
+                    if (recMarker == "1") req.Append("X-RC-Rec: 1\r\n");
+                    if (fsMarker == "1") req.Append("X-RC-Fs: 1\r\n");
                     if (bodyLen > 0) req.Append("Content-Length: ").Append(bodyLen).Append("\r\n");
 
                     req.Append("Connection: close\r\n\r\n");
@@ -607,17 +609,17 @@ namespace WorkBridge
         /// 성공하면 연결이 끝날 때까지 이 안에 머문다.
         /// </summary>
         internal static bool Relay(NetworkStream browser, Peer p, string wsKey,
-                                   byte[] preRead, string userIp, out string why)
+                                   byte[] preRead, string userIp, out string why, bool monitorOnly = false)
         {
             string token = Login(p, userIp, out why);
             if (string.IsNullOrEmpty(token)) return false;
 
-            try { return Upgrade(browser, p, wsKey, preRead, userIp, token, out why); }
+            try { return Upgrade(browser, p, wsKey, preRead, userIp, token, monitorOnly, out why); }
             finally { Logout(p, token); }
         }
 
         private static bool Upgrade(NetworkStream browser, Peer p, string wsKey,
-                                    byte[] preRead, string userIp, string token, out string why)
+                                    byte[] preRead, string userIp, string token, bool monitorOnly, out string why)
         {
             why = "";
 
@@ -648,7 +650,7 @@ namespace WorkBridge
                     // 그래야 하위 PC 가 셈한 Sec-WebSocket-Accept 가 브라우저가 기다리는
                     // 값과 같아진다. 응답 머리글을 손대지 않고 통째로 흘려보낼 수 있다.
                     byte[] req = Encoding.UTF8.GetBytes(
-                        "GET /ws HTTP/1.1\r\n" +
+                        "GET " + (monitorOnly ? "/ws?mode=monitor" : "/ws") + " HTTP/1.1\r\n" +
                         "Host: " + p.Host + ":" + p.Port + "\r\n" +
                         "Upgrade: websocket\r\n" +
                         "Connection: Upgrade\r\n" +
